@@ -1684,7 +1684,7 @@ class GekisouTestCase(unittest.TestCase):
                 "candidates": cand_small,
                 "criterion": "mean",
                 "k": 3,
-                "options": {"seeds": [0]},
+                "options": {"seeds": [0], "time_limit_ms": 0},
             },
         )
         self.assertTrue(oracle["optimality_certified"])
@@ -1806,7 +1806,7 @@ class GekisouTestCase(unittest.TestCase):
                     "candidates": cand,
                     "criterion": criterion,
                     "k": 3,
-                    "options": {"seeds": [0]},
+                    "options": {"seeds": [0], "time_limit_ms": 0},
                 },
             )
             self.assertTrue(oracle["optimality_certified"])
