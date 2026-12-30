@@ -588,11 +588,12 @@ SearchOutput search_teams(const SearchInput &input) {
     }
 
     // Precompute per-member skill classes (each class holds required snaps + top-5 non-required
-    // snaps sorted descending by snap_power, exact by pigeonhole principle).
+    // snaps, exact by pigeonhole principle) ordered by power + heuristic skill proxy.
     struct MemberClassGroup {
         int cls = 0;
         std::vector<int> snaps;
         double max_power = -std::numeric_limits<double>::infinity();
+        double max_rank = -std::numeric_limits<double>::infinity();
     };
     std::vector<std::vector<MemberClassGroup>> member_classes(static_cast<size_t>(n));
     if (can_prune_classes) {
@@ -602,20 +603,24 @@ SearchOutput search_teams(const SearchInput &input) {
                 const int col = snap < 0 ? s : snap;
                 const int cls = (*input.snap_skill_class)[static_cast<size_t>(i * width + col)];
                 const double p = snap_power[static_cast<size_t>(i * width + col)];
+                const double rk = p + skill_low[static_cast<size_t>(i * width + col)];
                 auto it = cls_to_idx.find(cls);
                 if (it == cls_to_idx.end()) {
                     const size_t idx = member_classes[static_cast<size_t>(i)].size();
                     cls_to_idx[cls] = idx;
-                    member_classes[static_cast<size_t>(i)].push_back({cls, {snap}, p});
+                    member_classes[static_cast<size_t>(i)].push_back({cls, {snap}, p, rk});
                 } else {
                     auto &grp = member_classes[static_cast<size_t>(i)][it->second];
                     grp.snaps.push_back(snap);
                     grp.max_power = std::max(grp.max_power, p);
+                    grp.max_rank = std::max(grp.max_rank, rk);
                 }
             }
             std::sort(member_classes[static_cast<size_t>(i)].begin(),
                       member_classes[static_cast<size_t>(i)].end(),
                       [](const MemberClassGroup &a, const MemberClassGroup &b) {
+                          if (a.max_rank != b.max_rank)
+                              return a.max_rank > b.max_rank;
                           if (a.max_power != b.max_power)
                               return a.max_power > b.max_power;
                           return a.cls < b.cls;
@@ -1235,10 +1240,13 @@ SearchOutput search_teams(const SearchInput &input) {
                     };
 
                     std::array<double, 6> rem_max_snap{};
-                    for (int sl = 4; sl >= 0; --sl)
+                    for (int sl = 4; sl >= 0; --sl) {
+                        double best_p = -std::numeric_limits<double>::infinity();
+                        for (const auto &grp : *slot_classes[static_cast<size_t>(sl)])
+                            best_p = std::max(best_p, grp.max_power);
                         rem_max_snap[static_cast<size_t>(sl)] =
-                            rem_max_snap[static_cast<size_t>(sl + 1)] +
-                            (*slot_classes[static_cast<size_t>(sl)])[0].max_power;
+                            rem_max_snap[static_cast<size_t>(sl + 1)] + best_p;
+                    }
                     const size_t shard_slot =
                         (shard_by_slot0 && slot_classes[0]->size() < static_cast<size_t>(shard_cnt) &&
                          slot_classes[1]->size() >= slot_classes[0]->size())
@@ -1567,9 +1575,11 @@ WarmStartResult run_gekisou_warm_start(
         int cls = 0;
         std::vector<int> snaps;
         double max_power = -std::numeric_limits<double>::infinity();
+        double max_rank = -std::numeric_limits<double>::infinity();
     };
     std::vector<std::vector<int>> top_all_snaps(static_cast<size_t>(n));
     std::vector<std::vector<WsClassGroup>> member_classes(static_cast<size_t>(n));
+    std::vector<double> snap_rank_val(static_cast<size_t>(width), 0.0);
 
     for (int i = 0; i < n; ++i) {
         std::vector<int> opt;
@@ -1585,21 +1595,25 @@ WarmStartResult run_gekisou_warm_start(
             snap_power[static_cast<size_t>(i * width + j)] = sp;
             best_snap_power[static_cast<size_t>(i)] =
                 std::max(best_snap_power[static_cast<size_t>(i)], sp);
-            const double gp = gk_sup_proxy ? (*gk_sup_proxy)[static_cast<size_t>(i * width + j)]
-                                           : 0.0;
+            const double gp =
+                gk_sup_proxy ? (*gk_sup_proxy)[static_cast<size_t>(i * width + j)] : 0.0;
+            const double sv =
+                slot_skill_proxy(slot_skill_table[static_cast<size_t>(i * width + j)]);
             best_gk_sup_proxy[static_cast<size_t>(i)] =
                 std::max(best_gk_sup_proxy[static_cast<size_t>(i)], gp);
             skill_proxy[static_cast<size_t>(i)] =
-                std::max(skill_proxy[static_cast<size_t>(i)],
-                         slot_skill_proxy(slot_skill_table[static_cast<size_t>(i * width + j)]) +
-                             gp * 10.0);
+                std::max(skill_proxy[static_cast<size_t>(i)], sv + gp * 10.0);
+            snap_rank_val[static_cast<size_t>(j)] = sp + gp * 3.0 + sv * 0.05;
             opt.push_back(j);
         }
         if (allow_empty_snaps || constraints.no_snaps) {
             opt.push_back(-1);
+            const double sv =
+                slot_skill_proxy(slot_skill_table[static_cast<size_t>(i * width + s)]);
             skill_proxy[static_cast<size_t>(i)] =
-                std::max(skill_proxy[static_cast<size_t>(i)],
-                         slot_skill_proxy(slot_skill_table[static_cast<size_t>(i * width + s)]));
+                std::max(skill_proxy[static_cast<size_t>(i)], sv);
+            snap_rank_val[static_cast<size_t>(s)] =
+                snap_power[static_cast<size_t>(i * width + s)] + sv * 0.05;
         }
         std::sort(opt.begin(), opt.end(), [&](int a, int b) {
             const int ca = a < 0 ? s : a;
@@ -1626,20 +1640,47 @@ WarmStartResult run_gekisou_warm_start(
                 if (!is_req)
                     ++cls_nonreq[cls];
                 const double p = snap_power[static_cast<size_t>(i * width + col)];
+                const double rk = snap_rank_val[static_cast<size_t>(col)];
                 auto it = cls_to_idx.find(cls);
                 if (it == cls_to_idx.end()) {
                     cls_to_idx[cls] = member_classes[static_cast<size_t>(i)].size();
-                    member_classes[static_cast<size_t>(i)].push_back({cls, {snap}, p});
+                    member_classes[static_cast<size_t>(i)].push_back({cls, {snap}, p, rk});
                 } else {
                     auto &grp = member_classes[static_cast<size_t>(i)][it->second];
                     grp.snaps.push_back(snap);
                     grp.max_power = std::max(grp.max_power, p);
+                    grp.max_rank = std::max(grp.max_rank, rk);
                 }
             }
+        }
+        // Union top-5 power with top-5 mission-active skill snaps so Phase 1/2 never miss
+        // high-synergy 2★/3★ snapshots behind higher-power inactive 4★ snapshots.
+        std::vector<int> opt_by_rank = opt;
+        std::sort(opt_by_rank.begin(), opt_by_rank.end(), [&](int a, int b) {
+            const int ca = a < 0 ? s : a;
+            const int cb = b < 0 ? s : b;
+            const double ra = snap_rank_val[static_cast<size_t>(ca)];
+            const double rb = snap_rank_val[static_cast<size_t>(cb)];
+            if (ra != rb)
+                return ra > rb;
+            return a < b;
+        });
+        int nonreq_skill = 0;
+        auto &tas = top_all_snaps[static_cast<size_t>(i)];
+        for (int snap : opt_by_rank) {
+            if (nonreq_skill >= 5)
+                break;
+            if (snap >= 0 && required_snap.count(snap) > 0)
+                continue;
+            if (std::find(tas.begin(), tas.end(), snap) == tas.end())
+                tas.push_back(snap);
+            ++nonreq_skill;
         }
         std::sort(member_classes[static_cast<size_t>(i)].begin(),
                   member_classes[static_cast<size_t>(i)].end(),
                   [](const WsClassGroup &a, const WsClassGroup &b) {
+                      if (a.max_rank != b.max_rank)
+                          return a.max_rank > b.max_rank;
                       if (a.max_power != b.max_power)
                           return a.max_power > b.max_power;
                       return a.cls < b.cls;
@@ -2563,8 +2604,11 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                         static_group_impossible(eff.condition_group, i))
                         continue;
                     active_sig.push_back({sid, lv, eff.id});
-                    if (eff.value > 0)
-                        proxy_val += static_cast<double>(eff.value);
+                    if (eff.value > 0) {
+                        const bool use_max =
+                            eff.max_value > 0 && (eff.type == 2001 || eff.type == 2003);
+                        proxy_val += static_cast<double>(use_max ? eff.max_value : eff.value);
+                    }
                 }
             }
             gk_sup_proxy[i * width + j] = proxy_val;
@@ -2792,19 +2836,26 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
     {
         bool bound_ok = (master.live.life_base > 0) && (master.live.life_onus <= 1.0f) &&
                         (chart.full.converted_count > 0) && (chart.full.events.size() <= 5);
-        auto group_has_cond = [&](int32_t group, int32_t type) -> bool {
+        auto group_all_rows_have_pos_cond = [&](int32_t group, int32_t type) -> bool {
             auto git = master.condition_sets.find(group);
-            if (git == master.condition_sets.end())
+            if (git == master.condition_sets.end() || git->second.empty())
                 return false;
-            for (const auto &row : git->second)
+            for (const auto &row : git->second) {
+                bool row_has = false;
                 for (int32_t cid : row)
                     if (auto cit = master.conditions.find(cid);
-                        cit != master.conditions.end() && cit->second.type == type)
-                        return true;
-            return false;
+                        cit != master.conditions.end() && cit->second.type == type &&
+                        cit->second.positive) {
+                        row_has = true;
+                        break;
+                    }
+                if (!row_has)
+                    return false;
+            }
+            return true;
         };
         auto effect_upper = [&](const SkillEffectRow &eff, bool is_gk_sup, double &out_note,
-                                double &out_combo) -> bool {
+                                double &out_combo, double &out_rush) -> bool {
             if (eff.value <= 0)
                 return true;
             const int32_t t = eff.type;
@@ -2834,8 +2885,9 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                     out_note += v;
                 return true;
             }
-            if (t == 2000 && is_gk_sup && group_has_cond(eff.trigger_group, 7021)) {
-                out_note += v;
+            if (t == 2000 && is_gk_sup &&
+                group_all_rows_have_pos_cond(eff.trigger_group, 7021)) {
+                out_rush += v;
                 return true;
             }
             if (eff.execute_limit > 0) {
@@ -2844,8 +2896,9 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
             }
             return false;
         };
-        std::vector<double> mem_gk_note(n, 0.0), mem_gk_combo(n, 0.0);
-        std::vector<double> slot_gk_note(n * width, 0.0), slot_gk_combo(n * width, 0.0);
+        std::vector<double> mem_gk_note(n, 0.0), mem_gk_combo(n, 0.0), mem_gk_rush(n, 0.0);
+        std::vector<double> slot_gk_note(n * width, 0.0), slot_gk_combo(n * width, 0.0),
+            slot_gk_rush(n * width, 0.0);
         for (size_t i = 0; i < n && bound_ok; ++i) {
             int32_t sid = members[i].card.gekiso_skill_id;
             if (sid) {
@@ -2859,7 +2912,8 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                             if (static_group_impossible(eff.trigger_group, i) ||
                                 static_group_impossible(eff.condition_group, i))
                                 continue;
-                            if (!effect_upper(eff, false, mem_gk_note[i], mem_gk_combo[i])) {
+                            if (!effect_upper(eff, false, mem_gk_note[i], mem_gk_combo[i],
+                                              mem_gk_rush[i])) {
                                 bound_ok = false;
                                 break;
                             }
@@ -2872,6 +2926,7 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
             for (size_t col = 0; col < width && bound_ok; ++col) {
                 double gn = mem_gk_note[i];
                 double gc = mem_gk_combo[i];
+                double gr = mem_gk_rush[i];
                 if (has_gk_skill[i] && col < s) {
                     for (size_t sl = 0; sl < 2 && bound_ok; ++sl) {
                         const int32_t ssid = snaps[col].card.gekiso_support_skill_ids[sl];
@@ -2890,7 +2945,7 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                             if (static_group_impossible(eff.trigger_group, i) ||
                                 static_group_impossible(eff.condition_group, i))
                                 continue;
-                            if (!effect_upper(eff, true, gn, gc)) {
+                            if (!effect_upper(eff, true, gn, gc, gr)) {
                                 bound_ok = false;
                                 break;
                             }
@@ -2899,6 +2954,7 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                 }
                 slot_gk_note[i * width + col] = gn;
                 slot_gk_combo[i * width + col] = gc;
+                slot_gk_rush[i * width + col] = gr;
             }
         }
         if (bound_ok) {
@@ -2918,7 +2974,24 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                     max_cf = std::max(max_cf, f32(std::min(cum, 1.0f) + 1.0f));
 
             const size_t num_notes = chart.notes.size();
-            std::vector<double> pref_w_unit(num_notes + 1, 0.0);
+            const size_t num_fevers =
+                std::min<size_t>(chart.full.fevers.size(), chart.setup.missions.size());
+            // Include the 500ms kSEnd->kSComplete hold + 2 frames for kSFinish/kSkillPrev.
+            auto is_luck_note = [&](size_t idx) -> bool {
+                if (!chart.luck)
+                    return false;
+                const int32_t fr = get_frame(chart.notes[idx].time_ms);
+                for (size_t r = 0; r < num_fevers; ++r) {
+                    if (chart.setup.missions[r] != kMLuck)
+                        continue;
+                    const auto [fs, fe] = chart.full.fevers[r];
+                    if (fr >= get_frame(fs) - 1 && fr <= get_frame(fe + 650) + 1)
+                        return true;
+                }
+                return false;
+            };
+            std::vector<double> pref_w_all(num_notes + 1, 0.0);
+            std::vector<double> pref_w_rush(num_notes + 1, 0.0);
             for (size_t i = 0; i < num_notes; ++i) {
                 int8_t j = chart.judgements[i];
                 float jf = chart.judge_frac[j];
@@ -2930,15 +3003,25 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                 if (r >= 0 && static_cast<size_t>(r) < chart.range_percent.size())
                     r_mult =
                         1.0 + std::max(0.0, static_cast<double>(chart.range_percent[r]) / 100.0);
+                const bool luck_note = is_luck_note(i);
                 const double w = static_cast<double>(chart.note_frac[i]) * static_cast<double>(jf) *
-                                 static_cast<double>(cf) * max_luck * r_mult;
-                pref_w_unit[i + 1] = pref_w_unit[i] + w;
+                                 static_cast<double>(cf) * (luck_note ? max_luck : 1.0) * r_mult;
+                pref_w_all[i + 1] = pref_w_all[i] + w;
+                pref_w_rush[i + 1] = pref_w_rush[i] + (luck_note ? w : 0.0);
             }
-            const double base_weight_unit = pref_w_unit[num_notes];
+            const double base_weight_all = pref_w_all[num_notes];
+            const double base_weight_rush = pref_w_rush[num_notes];
 
             std::vector<int32_t> ev_times;
             for (const auto &[_, tm] : chart.full.events)
                 ev_times.push_back(tm);
+            const size_t num_ev = ev_times.size();
+            std::vector<size_t> ev_lo(num_ev, 0);
+            for (size_t e = 0; e < num_ev; ++e) {
+                ev_lo[e] = static_cast<size_t>(
+                    std::lower_bound(chart.times.begin(), chart.times.end(), ev_times[e]) -
+                    chart.times.begin());
+            }
 
             std::vector<char> excluded_snap_ub(s, 0);
             for (int idx : constraints.excluded_snaps)
@@ -2950,121 +3033,208 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                 return !constraints.no_snaps && !excluded_snap_ub[col];
             };
 
-            std::vector<double> slot_live_unit(n * width, 0.0);
+            std::vector<std::array<double, 5>> slot_ev_live(n * width, std::array<double, 5>{});
+            std::vector<std::array<double, 5>> mem_max_ev_live(n, std::array<double, 5>{});
             std::vector<double> mem_max_gk_note(n, 0.0), mem_max_gk_combo(n, 0.0),
-                mem_max_live_unit(n, 0.0);
+                mem_max_gk_rush(n, 0.0);
             for (size_t i = 0; i < n; ++i) {
                 for (size_t col = 0; col < width; ++col) {
                     const auto &sk = slot_skill_table[i * width + col];
                     float ext = sk.extension_ms;
                     for (const auto &[ms, gate] : sk.gated_extensions) {
-                        if (ms > 0.0f && (!const_life_ok ||
-                                          life_gate_matches(gate, master.live.life_base)))
+                        if (ms > 0.0f &&
+                            (!const_life_ok || life_gate_matches(gate, master.live.life_base)))
                             ext = f32(ext + ms);
                     }
-                    double add = 0.0;
-                    int32_t max_dur = 0;
+                    std::array<double, 5> ev_w{};
                     for (const auto &eff : sk.effects) {
                         if (eff.delta <= 0)
                             continue;
                         if (const_life_ok && !life_gate_matches(eff.gate, master.live.life_base))
                             continue;
-                        add += static_cast<double>(eff.delta) / 100000.0;
-                        int32_t w = window_ms(eff.seconds, ext);
-                        if (w > max_dur)
-                            max_dur = w;
-                    }
-                    double max_win_w = 0.0;
-                    if (add > 0.0 && max_dur > 0) {
-                        for (int32_t start : ev_times) {
-                            const size_t lo = static_cast<size_t>(
-                                std::lower_bound(chart.times.begin(), chart.times.end(), start) -
-                                chart.times.begin());
+                        const int32_t dur = window_ms(eff.seconds, ext);
+                        if (dur <= 0)
+                            continue;
+                        const double add = static_cast<double>(eff.delta) / 100000.0;
+                        for (size_t e = 0; e < num_ev; ++e) {
+                            const size_t lo = ev_lo[e];
                             const int64_t end =
-                                std::min<int64_t>(static_cast<int64_t>(start) + max_dur, kI32Max);
+                                std::min<int64_t>(static_cast<int64_t>(ev_times[e]) + dur, kI32Max);
                             const size_t hi = static_cast<size_t>(
                                 std::lower_bound(chart.times.begin() + static_cast<ptrdiff_t>(lo),
                                                  chart.times.end(), static_cast<int32_t>(end)) -
                                 chart.times.begin());
-                            max_win_w = std::max(max_win_w, pref_w_unit[hi] - pref_w_unit[lo]);
+                            ev_w[e] += add * (pref_w_all[hi] - pref_w_all[lo]);
                         }
                     }
-                    const double lu = add * max_win_w;
-                    slot_live_unit[i * width + col] = lu;
+                    slot_ev_live[i * width + col] = ev_w;
                     if (col_allowed_ub(col)) {
                         mem_max_gk_note[i] =
                             std::max(mem_max_gk_note[i], slot_gk_note[i * width + col]);
                         mem_max_gk_combo[i] =
                             std::max(mem_max_gk_combo[i], slot_gk_combo[i * width + col]);
-                        mem_max_live_unit[i] = std::max(mem_max_live_unit[i], lu);
+                        mem_max_gk_rush[i] =
+                            std::max(mem_max_gk_rush[i], slot_gk_rush[i * width + col]);
+                        for (size_t e = 0; e < num_ev; ++e)
+                            mem_max_ev_live[i][e] = std::max(mem_max_ev_live[i][e], ev_w[e]);
                     }
                 }
             }
+
+            // Exact 5-slot x E-event max-weight disjoint assignment DP (E <= 5).
+            auto max_disjoint_live =
+                [num_ev](const std::array<const std::array<double, 5> *, 5> &evs) -> double {
+                if (num_ev == 0)
+                    return 0.0;
+                const int states = 1 << num_ev;
+                std::array<double, 32> dp{};
+                std::array<double, 32> next_dp{};
+                dp.fill(-1.0);
+                dp[0] = 0.0;
+                for (size_t sl = 0; sl < 5; ++sl) {
+                    next_dp = dp;
+                    const auto &w = *evs[sl];
+                    for (int mask = 0; mask < states; ++mask) {
+                        const double cur = dp[static_cast<size_t>(mask)];
+                        if (cur < 0.0)
+                            continue;
+                        for (size_t e = 0; e < num_ev; ++e) {
+                            const int bit = 1 << e;
+                            if (mask & bit)
+                                continue;
+                            const double val = cur + w[e];
+                            if (val > next_dp[static_cast<size_t>(mask | bit)])
+                                next_dp[static_cast<size_t>(mask | bit)] = val;
+                        }
+                    }
+                    dp = next_dp;
+                }
+                double best = 0.0;
+                for (int mask = 0; mask < states; ++mask)
+                    if (dp[static_cast<size_t>(mask)] > best)
+                        best = dp[static_cast<size_t>(mask)];
+                return best;
+            };
 
             const double scale = static_cast<double>(master.live.adjustment) *
                                  static_cast<double>(chart.difficulty_factor) /
                                  static_cast<double>(chart.full.converted_count);
             const double note_slack = static_cast<double>(num_notes + 3) * 2.0;
 
-            auto eval_ub = [base_weight_unit, scale, note_slack](double max_power, double gk_note,
-                                                                 double gk_combo, double live_w) {
+            auto eval_ub = [base_weight_all, base_weight_rush, scale, note_slack](
+                               double max_power, double gk_note, double gk_combo, double gk_rush,
+                               double live_w) {
                 if (max_power < 0.0)
                     return std::numeric_limits<double>::infinity();
                 return max_power * scale * (1.0 + gk_combo) *
-                           (base_weight_unit * (1.0 + gk_note) + live_w) * 1.001 +
+                           (base_weight_all * (1.0 + gk_note) + base_weight_rush * gk_rush +
+                            live_w) *
+                           1.001 +
                        note_slack;
             };
 
-            member_ub_fn = [eval_ub, mem_max_gk_note, mem_max_gk_combo,
-                            mem_max_live_unit](const std::vector<int> &tm,
-                                               double max_power) -> double {
-                double gn = 0.0, gc = 0.0, lw = 0.0;
-                for (int m : tm) {
-                    const size_t mi = static_cast<size_t>(m);
+            member_ub_fn = [eval_ub, max_disjoint_live, mem_max_gk_note, mem_max_gk_combo,
+                            mem_max_gk_rush, mem_max_ev_live](const std::vector<int> &tm,
+                                                              double max_power) -> double {
+                double gn = 0.0, gc = 0.0, gr = 0.0;
+                std::array<const std::array<double, 5> *, 5> evs{};
+                for (size_t sl = 0; sl < 5; ++sl) {
+                    const size_t mi = static_cast<size_t>(tm[sl]);
                     gn += mem_max_gk_note[mi];
                     gc += mem_max_gk_combo[mi];
-                    lw += mem_max_live_unit[mi];
+                    gr += mem_max_gk_rush[mi];
+                    evs[sl] = &mem_max_ev_live[mi];
                 }
-                return eval_ub(max_power, gn, gc, lw);
+                return eval_ub(max_power, gn, gc, gr, max_disjoint_live(evs));
             };
-            prefix_ub_fn = [eval_ub, width, slot_gk_note, slot_gk_combo, slot_live_unit,
-                            mem_max_gk_note, mem_max_gk_combo,
-                            mem_max_live_unit](const std::vector<int> &tm,
-                                               const std::array<int, 5> &rep_cols,
-                                               size_t fixed_slots, double max_power) -> double {
-                double gn = 0.0, gc = 0.0, lw = 0.0;
+            prefix_ub_fn = [eval_ub, max_disjoint_live, width, slot_gk_note, slot_gk_combo,
+                            slot_gk_rush, slot_ev_live, mem_max_gk_note, mem_max_gk_combo,
+                            mem_max_gk_rush, mem_max_ev_live](const std::vector<int> &tm,
+                                                              const std::array<int, 5> &rep_cols,
+                                                              size_t fixed_slots,
+                                                              double max_power) -> double {
+                double gn = 0.0, gc = 0.0, gr = 0.0;
+                std::array<const std::array<double, 5> *, 5> evs{};
                 for (size_t sl = 0; sl < 5; ++sl) {
                     const size_t mi = static_cast<size_t>(tm[sl]);
                     if (sl < fixed_slots) {
                         const size_t idx = mi * width + static_cast<size_t>(rep_cols[sl]);
                         gn += slot_gk_note[idx];
                         gc += slot_gk_combo[idx];
-                        lw += slot_live_unit[idx];
+                        gr += slot_gk_rush[idx];
+                        evs[sl] = &slot_ev_live[idx];
                     } else {
                         gn += mem_max_gk_note[mi];
                         gc += mem_max_gk_combo[mi];
-                        lw += mem_max_live_unit[mi];
+                        gr += mem_max_gk_rush[mi];
+                        evs[sl] = &mem_max_ev_live[mi];
                     }
                 }
-                return eval_ub(max_power, gn, gc, lw);
+                return eval_ub(max_power, gn, gc, gr, max_disjoint_live(evs));
             };
-            leaf_ub_fn = [eval_ub, width, slot_gk_note = std::move(slot_gk_note),
+            leaf_ub_fn = [eval_ub, max_disjoint_live, width,
+                          slot_gk_note = std::move(slot_gk_note),
                           slot_gk_combo = std::move(slot_gk_combo),
-                          slot_live_unit = std::move(slot_live_unit)](
+                          slot_gk_rush = std::move(slot_gk_rush),
+                          slot_ev_live = std::move(slot_ev_live)](
                              const std::vector<int> &tm, const std::array<int, 5> &rep_cols,
                              double max_power) -> double {
-                double gn = 0.0, gc = 0.0, lw = 0.0;
+                double gn = 0.0, gc = 0.0, gr = 0.0;
+                std::array<const std::array<double, 5> *, 5> evs{};
                 for (size_t sl = 0; sl < 5; ++sl) {
-                    const size_t idx = static_cast<size_t>(tm[sl]) * width +
-                                       static_cast<size_t>(rep_cols[sl]);
+                    const size_t idx =
+                        static_cast<size_t>(tm[sl]) * width + static_cast<size_t>(rep_cols[sl]);
                     gn += slot_gk_note[idx];
                     gc += slot_gk_combo[idx];
-                    lw += slot_live_unit[idx];
+                    gr += slot_gk_rush[idx];
+                    evs[sl] = &slot_ev_live[idx];
                 }
-                return eval_ub(max_power, gn, gc, lw);
+                return eval_ub(max_power, gn, gc, gr, max_disjoint_live(evs));
             };
         }
     }
+
+    // Heuristic ordering bonus passed via input.skill().first (unused by B&B soundness bounds)
+    // so walk_class_tuples visits mission-active skill classes before inactive higher-power snaps.
+    std::vector<double> slot_rank_bonus(n * width, 0.0);
+    {
+        std::array<double, 7> judge_share{};
+        if (!chart.judgements.empty()) {
+            for (int8_t j : chart.judgements)
+                if (j >= 0 && j < 7)
+                    judge_share[static_cast<size_t>(j)] += 1.0;
+            const double inv = 1.0 / static_cast<double>(chart.judgements.size());
+            for (double &v : judge_share)
+                v *= inv;
+        }
+        for (size_t idx = 0; idx < n * width; ++idx) {
+            double sv = 0.0;
+            const auto &sk = slot_skill_table[idx];
+            for (const auto &eff : sk.effects) {
+                if (eff.delta <= 0 || eff.seconds <= 0.0f)
+                    continue;
+                if (eff.gate.kind == 1 && !life_gate_matches(eff.gate, master.live.life_base))
+                    continue;
+                double weight = 1.0;
+                if (eff.type == 2004) {
+                    weight = 0.0;
+                    for (int32_t j : eff.judgements)
+                        if (j >= 0 && j < 7)
+                            weight += judge_share[static_cast<size_t>(j)];
+                }
+                if (weight > 0.0)
+                    sv += static_cast<double>(eff.delta) * weight *
+                          (static_cast<double>(eff.seconds) +
+                           static_cast<double>(sk.extension_ms) / 1000.0);
+            }
+            slot_rank_bonus[idx] = gk_sup_proxy[idx] * 3.0 + sv * 0.05;
+        }
+    }
+
+    // Seed exact shards with the warm-start kth-best score so B&B prunes from node 0.
+    std::optional<double> ws_floor;
+    if (!is_oracle && k > 0 && ws_res.hits.size() >= static_cast<size_t>(k))
+        ws_floor = ws_res.hits[static_cast<size_t>(k - 1)].key - 1e-6;
 
     auto run_shard = [&](std::optional<int> shard_idx,
                          std::optional<int> shard_cnt) -> SearchOutput {
@@ -3085,12 +3255,15 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
         input.time_limit_ms = exact_time_limit_ms;
         input.shard_index = shard_idx;
         input.shard_count = shard_cnt;
+        input.floor = ws_floor;
         input.member_upper_bound = member_ub_fn;
         input.prefix_upper_bound = prefix_ub_fn;
         input.leaf_upper_bound = leaf_ub_fn;
         input.skill_dominates = skill_dom_fn;
-        input.skill = [](int, int) {
-            return std::make_pair(0.0, std::numeric_limits<double>::max() / 16);
+        input.skill = [&slot_rank_bonus, width, s](int m, int sn) {
+            const size_t col = sn < 0 ? s : static_cast<size_t>(sn);
+            const double rk = slot_rank_bonus[static_cast<size_t>(m) * width + col];
+            return std::make_pair(rk, std::numeric_limits<double>::max() / 16);
         };
         input.member_bonus = [](int) { return 0.0; };
         input.snap_bonus = [](int) { return 0.0; };
