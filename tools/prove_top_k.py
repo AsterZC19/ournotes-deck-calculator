@@ -200,12 +200,16 @@ def main():
     members = {m["id"]: m for m in problem["catalog"]["members"]}
     snaps = {s["id"]: s for s in problem["catalog"]["snapshots"]}
     obj_label = "理论平均分" if args.objective == "mean" else "理论最高分"
+    j_mode = problem.get("settings", {}).get("judgement", {}).get("mode", "all_perfect")
+    l_mode = problem.get("settings", {}).get("life", {}).get("mode", "constant")
+    j_label = "AP" if j_mode == "all_perfect" else f"判定 {j_mode}"
+    l_label = "恒定生命" if l_mode == "constant" else f"生命 {l_mode}"
     lines = [
         f'# {problem["song"].get("title", problem["song"]["id"])}：{obj_label}前 {len(results)} 名',
         "",
         f'{problem["chart"]["difficulty"]} Lv.{problem["chart"]["level"]}；成员 {len(members)} 张、Snapshot {len(snaps)} 张。输入见 problem.json。',
         "",
-        "按成员组合区分名次，原生精确证明。AP、恒定生命；技能顺序随机。",
+        f"按成员组合区分名次，原生精确证明。{j_label}、{l_label}；技能顺序随机。",
         "",
         f"| 全局名次 | {obj_label} | 队长 | 配对与技能顺序（从左到右；★为队长） |",
         "|---:|---:|---|---|",
@@ -243,9 +247,16 @@ def main():
         "| 名次 | 已证明队长 | DFS 节点 | 搜索秒数 | 完成标志 |",
         "|---:|---:|---:|---:|---|",
     ]
+    cert_flag = (
+        "top_k_certified=true"
+        if audit.get("top_k_certified")
+        else (
+            f"{'mean_score_certified' if args.objective == 'mean' else 'theoretical_max_certified'}=true"
+        )
+    )
     lines.append(
         f'| 1..{len(results)} | {audit["leaders_proven"]}/{audit["leaders_requested"]} | '
-        f'{audit.get("dfs_nodes", 0):,} | {audit.get("elapsed_s", 0):.2f} | top_k_certified=true |'
+        f'{audit.get("dfs_nodes", 0):,} | {audit.get("elapsed_s", 0):.2f} | {cert_flag} |'
     )
     lines += [
         "",

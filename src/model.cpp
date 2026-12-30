@@ -906,6 +906,10 @@ SkillEffect parse_skill_effect(const Json &data, const Path &path) {
     }
     effect.cumulative_targets = int_array_or_empty<int64_t>(object, "cumulative_targets",
                                                             child(path, "cumulative_targets"));
+    effect.max_value = int_default(object, "max_value", 0, child(path, "max_value"));
+    if (effect.max_value < 0) {
+        fail(child(path, "max_value"), "max_value 不能为负数");
+    }
     return effect;
 }
 

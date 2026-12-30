@@ -756,6 +756,9 @@ def build_catalog(
             out["cumulative_type"] = _int(cumul.get("_skillCumulativeConditionType"))
             out["max_cumulative_count"] = _int(cumul.get("_maxCumulativeCount"))
             out["cumulative_targets"] = _int_list(cumul.get("_conditionTargetIDs"))
+        max_value = _int(effect.get("_maxEffectValue"))
+        if max_value != 0:
+            out["max_value"] = max_value
         return out
 
     leader_skills = [
@@ -952,13 +955,33 @@ def build_chart(
     return chart_dict
 
 
+def _event_type(tables: MasterTables, event_id: int) -> int:
+    if event_id == 0:
+        return 1
+    events = _optional_table(tables, "MasterEvent") or []
+    ev = next((r for r in events if _int(r.get("_id")) == event_id), None)
+    return _int(ev.get("_eventType"), default=1) or 1 if ev is not None else 1
+
+
 def _songs_for_event(tables: MasterTables, event_id: int) -> dict[int, list[Mapping[str, Any]]]:
-    """按歌曲分组课题曲；event_id=0 时包含全部活动。"""
+    """按歌曲分组课题曲或トライ楽曲；event_id=0 时包含全部活动。"""
     grouped: dict[int, list[Mapping[str, Any]]] = {}
+    if event_id != 0 and _event_type(tables, event_id) == 2:
+        for task in _optional_table(tables, "MasterTryMusic") or []:
+            if _int(task.get("_eventId")) != event_id:
+                continue
+            grouped.setdefault(_int(task.get("_liveMusicId")), []).append(task)
+        if grouped:
+            return grouped
     for task in tables.table("MasterChallengeMusic"):
         if event_id != 0 and _int(task.get("_eventId")) != event_id:
             continue
         grouped.setdefault(_int(task.get("_liveMusicId")), []).append(task)
+    if not grouped and event_id != 0:
+        for task in _optional_table(tables, "MasterTryMusic") or []:
+            if _int(task.get("_eventId")) != event_id:
+                continue
+            grouped.setdefault(_int(task.get("_liveMusicId")), []).append(task)
     return grouped
 
 
@@ -990,7 +1013,9 @@ def _resolve_song_ids(
 
     if event_id != 0:
         if not grouped:
-            raise CompileError(f"MasterChallengeMusic 里没有 _eventId == {event_id} 的曲目")
+            raise CompileError(
+                f"MasterChallengeMusic / MasterTryMusic 里没有 _eventId == {event_id} 的曲目"
+            )
         return sorted(grouped), grouped
 
     all_music = sorted(_int(row["_id"]) for row in tables.table("MasterLiveMusic"))
@@ -1009,21 +1034,29 @@ def build_song(
     song_context: str = "auto",
     score_mode: str = "normal",
 ) -> dict[str, Any]:
-    if song_context not in ("auto", "normal", "challenge"):
+    if song_context not in ("auto", "normal", "challenge", "try"):
         raise CompileError(f"未知 song_context: {song_context}")
     if song_context == "challenge" and not tasks:
         raise CompileError("课题曲必须有当前活动的 MasterChallengeMusic 行")
+    if song_context == "try" and not tasks:
+        raise CompileError("トライ楽曲必须有当前活动的 MasterTryMusic 行")
     if song_context == "normal":
         tasks = []
 
     task = tasks[0] if tasks else music
-    if task.get("_musicType") is None:
-        raise CompileError(f"曲目 {music.get('_id')} 缺少 _musicType")
+    raw_music_type = task.get("_musicType")
+    if raw_music_type is None:
+        raw_music_type = task.get("_liveMusicType")
+    if raw_music_type is None:
+        raise CompileError(f"曲目 {music.get('_id')} 缺少 _musicType / _liveMusicType")
     if len(tasks) > 1:
-        types = {_int(t.get("_musicType")) for t in tasks}
+        types = {
+            _int(t.get("_musicType") if t.get("_musicType") is not None else t.get("_liveMusicType"))
+            for t in tasks
+        }
         if len(types) > 1:
             raise CompileError(
-                f"曲目 {music.get('_id')} 有多条 MasterChallengeMusic 且 _musicType 不一致: {sorted(types)}"
+                f"曲目 {music.get('_id')} 有多条活动曲目行且曲目属性不一致: {sorted(types)}"
             )
 
     diff_key = f"_{difficulty}ID"
@@ -1040,7 +1073,7 @@ def build_song(
     song_dict: dict[str, Any] = {
         "id": _int(music["_id"]),
         "title": texts.get(title_id, title_id),
-        "type": _int(task.get("_musicType")),
+        "type": _int(raw_music_type),
         "bands": _int_list(music.get("_bandIDs")),
         "tags": _int_list(music.get("_bestMusicTagIDs")),
         "chart": build_chart(score, charts_dir, difficulty, score_mode=score_mode),
@@ -1166,13 +1199,15 @@ def compile_problem(
     if music is None:
         raise CompileError(f"MasterLiveMusic 里没有 _id == {song_id}")
 
-    if song_context == "challenge" and not event_id:
-        raise CompileError("--song-context challenge 必须指定非零 --event-id")
-    effective_context = (
-        ("challenge" if tasks and event_id else "normal")
-        if song_context == "auto"
-        else song_context
-    )
+    if song_context in ("challenge", "try") and not event_id:
+        raise CompileError(f"--song-context {song_context} 必须指定非零 --event-id")
+    if song_context == "auto":
+        if tasks and event_id:
+            effective_context = "try" if _event_type(tables, event_id) == 2 else "challenge"
+        else:
+            effective_context = "normal"
+    else:
+        effective_context = song_context
     song = build_song(
         tables,
         texts,
@@ -1199,9 +1234,13 @@ def compile_problem(
                 "event_id": int(event_id),
                 "song_context": effective_context,
                 "music_type_source": (
-                    "MasterChallengeMusic"
-                    if effective_context == "challenge"
-                    else "MasterLiveMusic"
+                    "MasterTryMusic"
+                    if effective_context == "try"
+                    else (
+                        "MasterChallengeMusic"
+                        if effective_context == "challenge"
+                        else "MasterLiveMusic"
+                    )
                 ),
                 "score_mode": (
                     "gekisou"
@@ -1209,7 +1248,7 @@ def compile_problem(
                     else (
                         "challenge_without_competitive_gekisou"
                         if effective_context == "challenge"
-                        else "normal"
+                        else ("try_live" if effective_context == "try" else "normal")
                     )
                 ),
             },
@@ -1297,9 +1336,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--song-context",
-        choices=("auto", "normal", "challenge"),
+        choices=("auto", "normal", "challenge", "try"),
         default="auto",
-        help="普通曲使用原曲属性；课题曲使用当前活动属性；auto 自动选择",
+        help="普通曲使用原曲属性；课题曲/トライ楽曲使用当期活动属性并保留综合力加成；auto 自动选择",
     )
     parser.add_argument(
         "--score-mode",
@@ -1506,17 +1545,26 @@ def build_event(
             if row["_group"] == reward_group and row["_eventGroup"] == group
         ]
 
+    has_challenge = _int(event.get("_challengeLiveEventPointGroup")) > 0
+    zero_ranks = [{"rank": r, "value": 0} for r in range(2, 8)]
     result = {
         "id": event_id,
+        "event_type": _int(event.get("_eventType"), default=1),
         "normal": {
-            "cp": points("MasterLiveChallengePoint"),
+            "cp": points("MasterLiveChallengePoint") if has_challenge else list(zero_ranks),
             "pt": points("MasterLiveEventPoint", event["_liveEventPointGroup"]),
             "rewards": rewards("MasterLiveEventReward", event["_liveEventRewardGroup"]),
         },
         "challenge": {
-            "pt": points("MasterChallengeLiveEventPoint", event["_challengeLiveEventPointGroup"]),
-            "rewards": rewards(
-                "MasterChallengeLiveEventReward", event["_challengeLiveEventRewardGroup"]
+            "pt": (
+                points("MasterChallengeLiveEventPoint", event["_challengeLiveEventPointGroup"])
+                if has_challenge
+                else list(zero_ranks)
+            ),
+            "rewards": (
+                rewards("MasterChallengeLiveEventReward", event["_challengeLiveEventRewardGroup"])
+                if _int(event.get("_challengeLiveEventRewardGroup")) > 0
+                else []
             ),
         },
         "normal_boosts": [
@@ -1560,13 +1608,21 @@ def build_event(
             if row["_group"] == music["_liveScoreRankGroup"]
         ]
     result["assumptions"]["score_rank_mode"] = "estimated_score"
-    result["challenge_music_ids"] = sorted(
+    challenge_ids = sorted(
         {
             _int(row["_liveMusicId"])
             for row in tables.table("MasterChallengeMusic")
             if _int(row["_eventId"]) == event_id
         }
     )
+    if has_challenge or challenge_ids:
+        result["challenge_music_ids"] = challenge_ids
+    try_rows = _optional_table(tables, "MasterTryMusic") or []
+    try_ids = sorted(
+        {_int(row["_liveMusicId"]) for row in try_rows if _int(row["_eventId"]) == event_id}
+    )
+    if try_ids:
+        result["try_music_ids"] = try_ids
     return result
 
 

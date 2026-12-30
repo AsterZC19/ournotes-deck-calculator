@@ -178,11 +178,43 @@ def main():
     )
     q = copy.deepcopy(p)
     q["catalog"]["conditions"] += [{"id": 2, "type": 3000, "targets": [2]}]
+    # DNF: rows [[1], [2]] is OR (cond 1 true OR cond 2 false -> active, 2x power).
     q["catalog"]["condition_groups"][0]["rows"] = [[1], [2]]
+    result, doc = invoke(q, "score", f)
+    assert result.returncode == 0 and doc["results"][0]["power"] == 2 * sum(
+        m["trained"][0] for m in q["catalog"]["members"][:5]
+    )
+    # Conjunction within one row: [[1, 2]] is AND (cond 1 true AND cond 2 false -> inactive, 1x power).
+    q["catalog"]["condition_groups"][0]["rows"] = [[1, 2]]
     result, doc = invoke(q, "score", f)
     assert result.returncode == 0 and doc["results"][0]["power"] == sum(
         m["trained"][0] for m in q["catalog"]["members"][:5]
     )
+    # 4013 song-band condition matches song.bands.
+    for song_bands, multiplier in [([7], 2), ([8], 1)]:
+        q = copy.deepcopy(p)
+        q["song"]["bands"] = song_bands
+        q["catalog"]["targets"][2] = {"id": 3, "band": 7}
+        q["catalog"]["conditions"][0].update(type=4013, targets=[3], positive=True)
+        result, doc = invoke(q, "score", f)
+        assert result.returncode == 0 and doc["results"][0]["power"] == multiplier * sum(
+            m["trained"][0] for m in q["catalog"]["members"][:5]
+        ), (song_bands, result.stderr, doc)
+    # Leader max_value clamps cumulative bonus (5 * 10000 bp capped to 20000 bp -> 3x total).
+    q = copy.deepcopy(p)
+    q["catalog"]["leader_skills"][0]["effects"][0] = {
+        "level": 5,
+        "effect_type": 1500,
+        "value": 10000,
+        "max_value": 20000,
+        "cumulative_type": 3000,
+        "max_cumulative_count": 5,
+        "cumulative_targets": [1],
+    }
+    result, doc = invoke(q, "score", f)
+    assert result.returncode == 0 and doc["results"][0]["power"] == 3 * sum(
+        m["trained"][0] for m in q["catalog"]["members"][:5]
+    ), (result.stderr, doc)
     q = copy.deepcopy(p)
     q["catalog"]["conditions"][0]["type"] = 99999
     result, _ = invoke(q, "score", f)

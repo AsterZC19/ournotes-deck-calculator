@@ -1154,6 +1154,7 @@ struct BeamState {
     SelectionSet character_set;
     int trigger_mask = 0;
     int64_t power = 0;
+    int64_t base_power = 0;
     double gain = 0.0;
     std::array<Pick, kMaxTeam> picks{};
     std::array<int, kMaxTeam> pairs{};
@@ -1165,6 +1166,27 @@ std::vector<BeamState> beam(const Game &game, int beam_width) {
     const int leader = game.leader_member;
     if (leader < 0)
         return {};
+    const bool formation_leader = shared.engine->rules().leader_has_formation_conditions(
+        *shared.members[static_cast<size_t>(leader)]);
+    const PowerMatrix *base_matrix =
+        formation_leader ? &shared.engine->base_power_matrix() : nullptr;
+    std::unordered_map<SelectionSet, int64_t, SelectionHash> leader_sum_cache;
+    auto partial_leader_sum = [&](const SelectionSet &set) -> int64_t {
+        auto it = leader_sum_cache.find(set);
+        if (it != leader_sum_cache.end())
+            return it->second;
+        std::vector<const Member *> team;
+        team.reserve(static_cast<size_t>(set.size));
+        for (int i = 0; i < set.size; ++i)
+            team.push_back(shared.members[static_cast<size_t>(set.values[static_cast<size_t>(i)])]);
+        int64_t delta = 0;
+        for (int i = 0; i < set.size; ++i)
+            delta += shared.engine->leader_power_delta(
+                static_cast<size_t>(leader), static_cast<size_t>(set.values[static_cast<size_t>(i)]),
+                &team);
+        leader_sum_cache.emplace(set, delta);
+        return delta;
+    };
     std::vector<BeamState> frontier;
     frontier.reserve(static_cast<size_t>(shared.snap_count));
     for (int snap = 0; snap < shared.snap_count; ++snap) {
@@ -1186,14 +1208,20 @@ std::vector<BeamState> beam(const Game &game, int beam_width) {
             continue;
         BeamState state;
         state.depth = 1;
-        state.power = game.slot_power(pair);
-        state.gain = best_gain;
-        state.picks[0] = Pick{pair, best_trigger, state.power, best_gain};
-        state.pairs[0] = pair;
         state.member_set = SelectionSet::single(leader);
         state.snapshot_set = SelectionSet::single(snap);
         state.character_set =
             SelectionSet::single(shared.members[static_cast<size_t>(leader)]->character);
+        if (formation_leader) {
+            state.base_power = (*base_matrix)[static_cast<size_t>(leader)][static_cast<size_t>(snap)];
+            state.power = state.base_power + partial_leader_sum(state.member_set);
+        } else {
+            state.power = game.slot_power(pair);
+            state.base_power = state.power;
+        }
+        state.gain = best_gain;
+        state.picks[0] = Pick{pair, best_trigger, state.power, best_gain};
+        state.pairs[0] = pair;
         state.trigger_mask = 1 << best_trigger;
         frontier.push_back(state);
     }
@@ -1206,6 +1234,8 @@ std::vector<BeamState> beam(const Game &game, int beam_width) {
             int pair;
             int trigger;
             int64_t power;
+            int64_t base_power;
+            int64_t team_power;
             double gain;
         };
         std::vector<Child> children;
@@ -1241,10 +1271,19 @@ std::vector<BeamState> beam(const Game &game, int beam_width) {
                 }
                 if (best_trigger < 0)
                     continue;
-                const int64_t slot = game.slot_power(pair);
+                const int64_t base_slot =
+                    formation_leader ? (*base_matrix)[static_cast<size_t>(member_index)]
+                                                     [static_cast<size_t>(snapshot_index)]
+                                     : game.slot_power(pair);
+                const int64_t team_power =
+                    formation_leader
+                        ? state.base_power + base_slot +
+                              partial_leader_sum(state.member_set.with(member_index))
+                        : state.power + base_slot;
                 const double score =
-                    static_cast<double>(state.power + slot) * (1.0 + state.gain + best_gain);
-                children.push_back(Child{score, index, pair, best_trigger, slot, best_gain});
+                    static_cast<double>(team_power) * (1.0 + state.gain + best_gain);
+                children.push_back(
+                    Child{score, index, pair, best_trigger, base_slot, base_slot, team_power, best_gain});
             }
         }
         if (children.empty())
@@ -1294,7 +1333,8 @@ std::vector<BeamState> beam(const Game &game, int beam_width) {
             state.snapshot_set.insert(item.snap);
             state.character_set.insert(shared.members[static_cast<size_t>(item.member)]->character);
             state.trigger_mask |= 1 << child.trigger;
-            state.power += child.power;
+            state.base_power += child.base_power;
+            state.power = child.team_power;
             state.gain += child.gain;
             next.push_back(state);
         }
@@ -1535,6 +1575,41 @@ Solution large_neighborhood(const Game &game, Solution best, double deadline,
     if (!best.found || shared.team_size < 2)
         return best;
     const double started = wall_s();
+    const bool formation_leader = shared.engine->rules().leader_has_formation_conditions(
+        *shared.members[static_cast<size_t>(game.leader_member)]);
+    const PowerMatrix *base_matrix =
+        formation_leader ? &shared.engine->base_power_matrix() : nullptr;
+    std::unordered_map<SelectionSet, int64_t, SelectionHash> leader_sum_cache;
+    auto exact_team_power = [&](const std::vector<int> &team_pairs) -> double {
+        if (!formation_leader) {
+            double total = 0;
+            for (int pair : team_pairs)
+                total += game.slot_power(pair);
+            return total;
+        }
+        SelectionSet mset;
+        int64_t total = 0;
+        for (int pair : team_pairs) {
+            const auto &item = shared.pairs[static_cast<size_t>(pair)];
+            mset.insert(item.member);
+            total += (*base_matrix)[static_cast<size_t>(item.member)][static_cast<size_t>(item.snap)];
+        }
+        auto it = leader_sum_cache.find(mset);
+        if (it == leader_sum_cache.end()) {
+            std::vector<const Member *> team;
+            team.reserve(static_cast<size_t>(mset.size));
+            for (int i = 0; i < mset.size; ++i)
+                team.push_back(
+                    shared.members[static_cast<size_t>(mset.values[static_cast<size_t>(i)])]);
+            int64_t delta = 0;
+            for (int i = 0; i < mset.size; ++i)
+                delta += shared.engine->leader_power_delta(
+                    static_cast<size_t>(game.leader_member),
+                    static_cast<size_t>(mset.values[static_cast<size_t>(i)]), &team);
+            it = leader_sum_cache.emplace(mset, delta).first;
+        }
+        return static_cast<double>(total + it->second);
+    };
     std::set<std::vector<int>> evaluated;
     for (int round = 0; round < 2 && wall_s() < deadline; ++round) {
         bool improved = false;
@@ -1602,11 +1677,9 @@ Solution large_neighborhood(const Game &game, Solution best, double deadline,
                     std::sort(key.begin(), key.end());
                     if (evaluated.count(key))
                         return;
-                    double power = 0, gain = 0;
-                    for (int pair : pairs) {
-                        power += game.slot_power(pair);
+                    double power = exact_team_power(pairs), gain = 0;
+                    for (int pair : pairs)
                         gain += shared.max_gain(pair);
-                    }
                     const double base = shared.score_objective && shared.linear_score_bound_enabled
                                             ? shared.score_base_coefficient
                                             : 1.0;
@@ -1647,9 +1720,7 @@ Solution large_neighborhood(const Game &game, Solution best, double deadline,
                 std::sort(key.begin(), key.end());
                 evaluated.insert(std::move(key));
                 if (shared.score_objective && shared.linear_score_bound_enabled) {
-                    double power = 0;
-                    for (int pair : proposal)
-                        power += game.slot_power(pair);
+                    const double power = exact_team_power(proposal);
                     if (linear_score_upper(shared, power,
                                            completed_linear_gain(shared, proposal)) <= best.index) {
                         ++stats.bound_pruned;
@@ -1884,12 +1955,15 @@ void bnb_dfs(Bnb &ctx, int level, int min_pair, const SelectionSet &member_set,
     }
     std::sort(group_power.begin(), group_power.end(), std::greater<double>());
     std::sort(group_gain.begin(), group_gain.end(), std::greater<double>());
+    auto add_up = [](double a, double b) {
+        return std::nextafter(a + b, std::numeric_limits<double>::infinity());
+    };
     double cheap_power = power, cheap_gain = 0;
     for (int pair : trial)
-        cheap_gain += shared.max_gain(pair);
+        cheap_gain = add_up(cheap_gain, shared.max_gain(pair));
     for (int i = 0; i < remaining; ++i) {
-        cheap_power += group_power[i];
-        cheap_gain += group_gain[i];
+        cheap_power = add_up(cheap_power, group_power[i]);
+        cheap_gain = add_up(cheap_gain, group_gain[i]);
     }
     // Relax Snapshot conflicts first, before scanning the full pair matrix.
     if (shared.score_objective ? shared.linear_score_bound_enabled &&
@@ -1942,23 +2016,23 @@ void bnb_dfs(Bnb &ctx, int level, int min_pair, const SelectionSet &member_set,
     std::sort(group_gain.begin(), group_gain.end(), std::greater<double>());
     double power_bound = power, gain_bound = 0, trigger_bound = 0;
     for (int p : trial)
-        gain_bound += shared.max_gain(p);
+        gain_bound = add_up(gain_bound, shared.max_gain(p));
     for (int i = 0; i < remaining; ++i) {
-        power_bound += group_power[i];
-        gain_bound += group_gain[i];
+        power_bound = add_up(power_bound, group_power[i]);
+        gain_bound = add_up(gain_bound, group_gain[i]);
     }
     for (int k = 0; k < team_size; ++k)
-        trigger_bound += trigger_max[k];
+        trigger_bound = add_up(trigger_bound, trigger_max[k]);
     gain_bound = std::min(gain_bound, trigger_bound);
     if (shared.distinct_snapshots) {
         std::sort(snapshot_power.begin(), snapshot_power.end(), std::greater<double>());
         std::sort(snapshot_gain.begin(), snapshot_gain.end(), std::greater<double>());
         double sp = power, sg = 0;
         for (int p : trial)
-            sg += shared.max_gain(p);
+            sg = add_up(sg, shared.max_gain(p));
         for (int i = 0; i < remaining; ++i) {
-            sp += snapshot_power[i];
-            sg += snapshot_gain[i];
+            sp = add_up(sp, snapshot_power[i]);
+            sg = add_up(sg, snapshot_gain[i]);
         }
         power_bound = std::min(power_bound, sp);
         gain_bound = std::min(gain_bound, sg);
@@ -2238,7 +2312,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
         if (use_index_pruning && !engine.rules().leader_has_formation_conditions(
                                      *shared.members[static_cast<size_t>(leader_member)]))
             prune(shared, matrix);
-        else if (use_index_pruning)
+        else
             shared.keep_at.assign(shared.pairs.size() * static_cast<size_t>(team_size), 1);
         game.by_power.resize(shared.pairs.size());
         for (size_t i = 0; i < shared.pairs.size(); ++i)

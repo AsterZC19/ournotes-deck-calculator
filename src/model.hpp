@@ -119,6 +119,7 @@ struct SkillEffect {
     int cumulative_type = 0;
     int max_cumulative_count = 0;
     std::vector<int64_t> cumulative_targets;
+    int64_t max_value = 0;
 };
 
 struct Skill {

@@ -215,10 +215,111 @@ void test_self_contained_engine() {
         CHECK_NEAR(val, *mn.ranking_score, 1e-12);
 }
 
+void test_leader_max_value_dnf_and_4013() {
+    auto eval_power = [](const Json &doc) {
+        Problem p = parse_problem(doc);
+        Engine engine(p);
+        Formation f;
+        f.leader = 1;
+        f.slots = {Slot{1, 11, 1}, Slot{2, 12, 2}, Slot{3, 13, 3}};
+        EvalOptions given;
+        given.order_search = "given";
+        return engine.evaluate(f, given).power;
+    };
+    const char *base_json = R"JSON({
+      "schema": "ournotes-deck-problem@1",
+      "input_mode": "experimental",
+      "song": {"id": 1002, "title": "rules", "type": 1, "bands": [7]},
+      "chart": {
+        "difficulty": "expert",
+        "level": 24,
+        "notes": [{"t": 1000, "op": 1}, {"t": 2000, "op": 1}],
+        "skill_times_ms": [900, 1900, 2900]
+      },
+      "catalog": {
+        "fix": {"music_type_base_bp": 0, "type_link_base_bp": 0},
+        "members": [
+          {"id": 1, "character": 1, "band": 1, "card_type": 1, "trained": [1000, 1000, 1000], "live_skill": 1, "leader_skill": 1},
+          {"id": 2, "character": 2, "band": 1, "card_type": 1, "trained": [1000, 1000, 1000], "live_skill": 1, "leader_skill": 1},
+          {"id": 3, "character": 3, "band": 2, "card_type": 2, "trained": [1000, 1000, 1000], "live_skill": 1, "leader_skill": 1}
+        ],
+        "snapshots": [
+          {"id": 11, "card_type": 1, "trained": [0, 0, 0], "support_skills": []},
+          {"id": 12, "card_type": 1, "trained": [0, 0, 0], "support_skills": []},
+          {"id": 13, "card_type": 2, "trained": [0, 0, 0], "support_skills": []}
+        ],
+        "targets": [
+          {"id": 1, "band": 1},
+          {"id": 2, "band": 3},
+          {"id": 3, "band": 7}
+        ],
+        "conditions": [
+          {"id": 1, "type": 3000, "targets": [1]},
+          {"id": 2, "type": 3000, "targets": [2]}
+        ],
+        "condition_groups": [{"group": 10, "rows": [[1], [2]]}],
+        "live_skills": [
+          {"id": 1, "effects": [{"level": 5, "effect_type": 2000, "value": 1000, "duration_ms": 1000}]}
+        ],
+        "leader_skills": [
+          {"id": 1, "effects": [{"level": 5, "effect_type": 1000, "value": 10000, "condition_group": 10}]}
+        ],
+        "support_skills": [],
+        "note_parameters": [{"op": 1, "score_percent": 100}],
+        "combo_bonuses": [{"type": 0, "required_combo_count": 0, "factor": 0.0}]
+      },
+      "settings": {
+        "team_size": 3,
+        "base_duration_ms": 1000,
+        "score_model": {"level_alpha": 0.005, "rounding": "float32_floor"}
+      }
+    })JSON";
+    const int64_t base_sum = 3 * 3000;
+
+    auto replace_once = [](std::string s, const std::string &from, const std::string &to) {
+        const auto pos = s.find(from);
+        CHECK(pos != std::string::npos);
+        if (pos != std::string::npos)
+            s.replace(pos, from.size(), to);
+        return s;
+    };
+
+    // DNF: [[1], [2]] is OR (true -> 2x), [[1, 2]] is AND (false -> 1x).
+    CHECK(eval_power(Json::parse(base_json)) == 2 * base_sum);
+    CHECK(eval_power(Json::parse(replace_once(base_json, "[[1], [2]]", "[[1, 2]]"))) == base_sum);
+
+    // 4013 song-band matching.
+    std::string band_hit = replace_once(
+        replace_once(base_json, R"({"id": 1, "type": 3000, "targets": [1]})",
+                     R"({"id": 1, "type": 4013, "targets": [3]})"),
+        "[[1], [2]]", "[[1]]");
+    CHECK(eval_power(Json::parse(band_hit)) == 2 * base_sum);
+    CHECK(eval_power(Json::parse(replace_once(band_hit, "\"bands\": [7]", "\"bands\": [8]"))) ==
+          base_sum);
+
+    // max_value clamp on cumulative leader skill (exact & !team upper bound).
+    std::string clamped = replace_once(
+        base_json,
+        R"({"level": 5, "effect_type": 1000, "value": 10000, "condition_group": 10})",
+        R"({"level": 5, "effect_type": 1500, "value": 10000, "max_value": 15000, "cumulative_type": 3000, "max_cumulative_count": 3, "cumulative_targets": [1]})");
+    Problem cp = parse_problem(Json::parse(clamped));
+    Engine ce(cp);
+    // 2 band-1 members * 10000 = 20000 clamped to 15000 (+150% -> 2.5x).
+    Formation f;
+    f.leader = 1;
+    f.slots = {Slot{1, 11, 1}, Slot{2, 12, 2}, Slot{3, 13, 3}};
+    EvalOptions given;
+    given.order_search = "given";
+    CHECK(ce.evaluate(f, given).power == (base_sum * 25) / 10);
+    // !team upper bound also obeys max_value (3 * 10000 = 30000 clamped to 15000 -> +4500 on 3000).
+    CHECK(ce.leader_power_delta(0, 0, nullptr) == (3000 * 15000) / 10000);
+}
+
 }
 
 int main() {
     test_self_contained_engine();
+    test_leader_max_value_dnf_and_4013();
 
     const char *from_env = std::getenv("OURNOTES_PROBLEM");
     std::string path = from_env != nullptr ? from_env : "/tmp/prob-100109-expert.json";

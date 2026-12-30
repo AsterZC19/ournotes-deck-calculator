@@ -378,13 +378,43 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
             supported = false;
         }
         if (supported) {
-            double live = 0;
-            for (double v : engine.boosts())
-                live += v;
-            live *= 1 + (engine.members().size() + 2) * std::numeric_limits<float>::epsilon();
-            std::vector<float> live_bound(
-                engine.chart().times.size(),
-                std::nextafter(static_cast<float>(live), std::numeric_limits<float>::infinity()));
+            const auto &chart = engine.chart();
+            const int team_sz = engine.team_size();
+            const auto &durations = engine.durations();
+            const auto &boosts = engine.boosts();
+            const auto &skill_times = engine.problem().chart.skill_times_ms;
+            std::vector<std::vector<float>> maxima(
+                static_cast<size_t>(team_sz), std::vector<float>(chart.times.size(), 0.0f));
+            for (size_t m = 0; m < engine.members().size(); ++m) {
+                if (durations[m].empty())
+                    continue;
+                const int64_t duration =
+                    *std::max_element(durations[m].begin(), durations[m].end());
+                const float value = static_cast<float>(boosts[m]);
+                for (int k = 0; k < team_sz && static_cast<size_t>(k) < skill_times.size(); ++k) {
+                    const int64_t skill_start = skill_times[static_cast<size_t>(k)];
+                    const int64_t skill_end = skill_start + duration;
+                    const size_t lo = static_cast<size_t>(
+                        std::lower_bound(chart.times.begin(), chart.times.end(), skill_start) -
+                        chart.times.begin());
+                    const size_t hi = static_cast<size_t>(
+                        std::lower_bound(chart.times.begin() + static_cast<ptrdiff_t>(lo),
+                                         chart.times.end(), skill_end) -
+                        chart.times.begin());
+                    for (size_t i = lo; i < hi; ++i)
+                        maxima[static_cast<size_t>(k)][i] =
+                            std::max(maxima[static_cast<size_t>(k)][i], value);
+                }
+            }
+            std::vector<float> live_bound(chart.times.size());
+            for (size_t i = 0; i < chart.times.size(); ++i) {
+                double sum = 0.0;
+                for (int k = 0; k < team_sz; ++k)
+                    sum += maxima[static_cast<size_t>(k)][i];
+                sum *= 1 + (team_sz + 1) * std::numeric_limits<float>::epsilon();
+                live_bound[i] = std::nextafter(static_cast<float>(sum),
+                                               std::numeric_limits<float>::infinity());
+            }
             score_bound = engine.linear_score_bound(live_bound);
             stats.score_bound_enabled = score_bound.enabled;
         }
@@ -1330,8 +1360,32 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
     }
     struct State {
         Formation f;
-        double power = 0, gain = 0, pt = 0, drop = 0;
+        double power = 0, base_power = 0, gain = 0, pt = 0, drop = 0;
         Yield y;
+    };
+    std::map<std::pair<int, std::vector<int>>, int64_t> leader_sum_cache;
+    auto partial_leader_sum = [&](int leader_idx, const std::vector<Slot> &slots) -> int64_t {
+        std::vector<int> member_indices;
+        member_indices.reserve(slots.size());
+        for (const auto &slot : slots)
+            member_indices.push_back(engine.member_pos(slot.member));
+        std::sort(member_indices.begin(), member_indices.end());
+        auto key = std::make_pair(leader_idx, std::move(member_indices));
+        auto it = leader_sum_cache.find(key);
+        if (it != leader_sum_cache.end())
+            return it->second;
+        if (leader_sum_cache.size() >= 8192)
+            leader_sum_cache.clear();
+        std::vector<const Member *> team;
+        team.reserve(key.second.size());
+        for (int idx : key.second)
+            team.push_back(engine.members()[static_cast<size_t>(idx)]);
+        int64_t delta = 0;
+        for (int idx : key.second)
+            delta += engine.leader_power_delta(static_cast<size_t>(leader_idx),
+                                               static_cast<size_t>(idx), &team);
+        leader_sum_cache.emplace(std::move(key), delta);
+        return delta;
     };
     auto metric = [](const State &s, int axis) {
         const double index = s.power * (1 + s.gain);
@@ -1383,8 +1437,17 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
             return false;
         n = state;
         n.f.slots.push_back(Slot{m->id, snap->id, static_cast<int>(n.f.slots.size()) + 1});
+        int leader_idx = engine.member_pos(state.f.leader);
         int mi = engine.member_pos(m->id), si = engine.snapshot_pos(snap->id);
-        n.power += engine.slot_power(engine.member_pos(state.f.leader), mi, si);
+        if (engine.rules().leader_has_formation_conditions(
+                *engine.members()[static_cast<size_t>(leader_idx)])) {
+            n.base_power += engine.base_power_matrix()[static_cast<size_t>(mi)]
+                                                      [static_cast<size_t>(si)];
+            n.power = n.base_power + partial_leader_sum(leader_idx, n.f.slots);
+        } else {
+            n.power += engine.slot_power(static_cast<size_t>(leader_idx), static_cast<size_t>(mi),
+                                         static_cast<size_t>(si));
+        }
         const auto &gains = engine.gains()[mi][si];
         n.gain += *std::max_element(gains.begin(), gains.end());
         const auto &mb = member_bonuses.at(m->id);

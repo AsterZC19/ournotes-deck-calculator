@@ -245,16 +245,35 @@ bool target_matches_impl(const CatalogIndex &index, const Target &row, const Mem
     return checks[0] && checks[1] && checks[2] && checks[3];
 }
 
-bool condition_matches_impl(const Rules &rules, const CatalogIndex &index, int64_t condition_id,
-                            const Member &member) {
+bool song_target_matches(const Target &target, const Song &song) {
+    if (target.band == 0 && target.music_type == 0 && target.tag == 0) {
+        return false;
+    }
+    return (target.band == 0 || contains_int(song.bands, target.band)) &&
+           (target.music_type == 0 || song.type == target.music_type) &&
+           (target.tag == 0 || contains_int(song.tags, target.tag));
+}
+
+bool condition_matches_impl(const Rules &rules, const CatalogIndex &index, const Song &song,
+                            int64_t condition_id, const Member &member) {
     const auto found = index.condition_by_id.find(condition_id);
     if (found == index.condition_by_id.end()) {
         throw SpecError("未知技能条件 ID " + std::to_string(condition_id));
     }
     const Condition &row = *found->second;
+    if (row.type == 4013) {
+        bool matched = false;
+        for (int64_t target_id : row.targets) {
+            if (song_target_matches(require_target(index, target_id), song)) {
+                matched = true;
+                break;
+            }
+        }
+        return row.positive ? matched : !matched;
+    }
     if (row.type != 5000) {
         throw SpecError("技能条件 " + std::to_string(row.id) + " 的 type=" +
-                        std::to_string(row.type) + " 未支持（v1 只实现 5000：目标匹配）");
+                        std::to_string(row.type) + " 未支持（v1 只实现 5000/4013：目标/乐曲匹配）");
     }
     bool matched = false;
     for (int64_t target_id : row.targets) {
@@ -905,9 +924,8 @@ Rules::Rules(const Problem &problem, const CatalogIndex &index)
       unmapped_is_error_(problem.settings.leader_unmapped_effect_types == "error") {
     if (problem.settings.leader_effect_axes.empty()) {
 
-        leader_axes_ = {{1000, "all"},         {1001, "technique"},   {1002, "visual"},
-                        {1003, "performance"}, {1500, "all"},         {1501, "technique"},
-                        {1502, "visual"},      {1503, "performance"}, {3000, "all"}};
+        leader_axes_ = {{1000, "all"}, {1001, "technique"},   {1002, "visual"}, {1003, "performance"},
+                        {1500, "all"}, {1501, "technique"},   {1502, "visual"}, {1503, "performance"}};
     }
     for (const auto &entry : problem.settings.leader_effect_axes) {
         const std::string &axis = entry.second;
@@ -1004,7 +1022,7 @@ bool Rules::condition_group_matches(int group, const Member &member) const {
     for (const std::vector<int64_t> &row : found->second->rows) {
         bool all = true;
         for (int64_t condition_id : row) {
-            if (!condition_matches_impl(*this, index_, condition_id, member)) {
+            if (!condition_matches_impl(*this, index_, problem_.song, condition_id, member)) {
                 all = false;
                 break;
             }
@@ -1069,16 +1087,18 @@ bool Rules::leader_condition_matches(int group_id, const Member &member,
     const auto group = index_.condition_group_by_group.find(group_id);
     if (group == index_.condition_group_by_group.end())
         throw SpecError("未知队长技能条件组 " + std::to_string(group_id));
-    // Static leader conditions use conjunction, including formation predicates.
-    bool result = true;
-    for (const auto &row : group->second->rows)
+    if (group->second->rows.empty())
+        return true;
+    // DNF across MasterSkillConditionSet rows (OR of rows, AND within row).
+    for (const auto &row : group->second->rows) {
+        bool row_ok = true;
         for (auto id : row) {
             const auto found = index_.condition_by_id.find(id);
             if (found == index_.condition_by_id.end())
                 throw SpecError("未知队长技能条件 " + std::to_string(id));
             const auto &condition = *found->second;
             if (condition.type != 0 && condition.type != 5000 && condition.type != 3000 &&
-                condition.type != 3001 && condition.type != 4012)
+                condition.type != 3001 && condition.type != 4012 && condition.type != 4013)
                 throw SpecError("队长技能条件类型未支持: " + std::to_string(condition.type));
             auto matches = [&](const Member &candidate) {
                 if (condition.targets.empty())
@@ -1110,10 +1130,24 @@ bool Rules::leader_condition_matches(int group_id, const Member &member,
                         throw SpecError("队长歌曲属性条件缺少 music_type");
                     value |= music_type == problem_.song.type;
                 }
+            } else if (condition.type == 4013) {
+                value = false;
+                for (auto target : condition.targets) {
+                    if (song_target_matches(require_target(index_, target), problem_.song)) {
+                        value = true;
+                        break;
+                    }
+                }
             }
-            result &= condition.positive ? value : !value;
+            if (!(condition.positive ? value : !value)) {
+                row_ok = false;
+                break;
+            }
         }
-    return result;
+        if (row_ok)
+            return true;
+    }
+    return false;
 }
 
 int64_t Rules::cumulative_multiplier(const SkillEffect &effect, const Member &leader,
@@ -1253,7 +1287,10 @@ Triple Rules::leader_bonus_bp(const Member &leader, const Member &member,
             }
             const bool is_cumulative = effect->cumulative_type != 0;
             const int64_t mult = is_cumulative ? cumulative_multiplier(*effect, leader, team) : 1;
-            const int64_t raw_value = effect->value * mult;
+            int64_t raw_value = effect->value * mult;
+            if (effect->max_value > 0 && raw_value > effect->max_value) {
+                raw_value = effect->max_value;
+            }
             const int64_t value =
                 !team && leader_has_formation && (effect->condition_group != 0 || is_cumulative)
                     ? std::max<int64_t>(0, raw_value)
