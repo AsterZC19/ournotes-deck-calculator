@@ -462,8 +462,10 @@ def main():
     p_classes = prepared(2)
     p_classes["settings"]["team_size"] = 1
     p_classes["chart"]["skill_times_ms"] = [0]
-    for i, note in enumerate(p_classes["chart"]["notes"]):
-        note["t"] = i
+    base_dur = p_classes["settings"]["base_duration_ms"]
+    p_classes["chart"]["notes"] = [
+        {"t": base_dur + i * 250 - 1, "op": 1} for i in range(258)
+    ]
     template = p_classes["catalog"]["snapshots"][0]
     p_classes["catalog"]["snapshots"] = []
     p_classes["catalog"]["support_skills"] = []

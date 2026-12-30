@@ -1,10 +1,12 @@
 #include "event.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <exception>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <tuple>
@@ -100,6 +102,66 @@ struct FiniteCP {
     Json distribution;
 };
 FiniteCP finite_cp(const Candidate &candidate, uint64_t runs, int64_t initial, int64_t cost) {
+    if (cost > 0 && cost <= 4096) {
+        const size_t n = static_cast<size_t>(cost);
+        using DenseLaw = std::vector<long double>;
+        auto multiply_dense = [&](const DenseLaw &a, const DenseLaw &b) {
+            DenseLaw result(n, 0.0L);
+            for (size_t x = 0; x < n; ++x) {
+                const long double p = a[x];
+                if (p == 0.0L)
+                    continue;
+                for (size_t y = 0; y < n; ++y) {
+                    const long double q = b[y];
+                    if (q == 0.0L)
+                        continue;
+                    const size_t idx = (x + y < n) ? (x + y) : (x + y - n);
+                    result[idx] += p * q;
+                }
+            }
+            return result;
+        };
+        DenseLaw increment(n, 0.0L), remainder(n, 0.0L);
+        remainder[static_cast<size_t>(initial % cost)] = 1.0L;
+        long double mean = 0, law_mass = 0;
+        for (const auto &[cp, probability] : candidate.cp_distribution) {
+            increment[static_cast<size_t>(cp % cost)] += probability;
+            mean += static_cast<long double>(cp) * probability;
+            law_mass += probability;
+        }
+        mean /= law_mass;
+        for (long double &probability : increment)
+            probability /= law_mass;
+        const uint64_t count = runs;
+        while (runs) {
+            if (runs & 1)
+                remainder = multiply_dense(remainder, increment);
+            runs >>= 1;
+            if (runs)
+                increment = multiply_dense(increment, increment);
+        }
+        long double remaining = 0, mass = 0;
+        for (size_t cp = 0; cp < n; ++cp) {
+            const long double probability = remainder[cp];
+            if (probability == 0.0L)
+                continue;
+            remaining += static_cast<long double>(cp) * probability;
+            mass += probability;
+        }
+        remaining /= mass;
+        Json distribution = Json::array();
+        for (size_t cp = 0; cp < n; ++cp) {
+            const long double probability = remainder[cp];
+            if (probability == 0.0L)
+                continue;
+            Json row = Json::object();
+            row.set("cp", Json(static_cast<int64_t>(cp)));
+            row.set("probability", Json(double(probability / mass)));
+            distribution.push_back(std::move(row));
+        }
+        return {double((initial + count * mean - remaining) / cost), double(remaining),
+                std::move(distribution)};
+    }
     using Law = std::map<int64_t, long double>;
     auto multiply = [&](const Law &a, const Law &b) {
         Law result;
@@ -362,12 +424,15 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
             }
         }
     };
-    auto finite_envelope_covered = [&](const Yield &envelope) {
-        return std::any_of(pool.begin(), pool.end(), [&](const Candidate &candidate) {
+    auto finite_envelope_covered_in = [&](const std::vector<Candidate> &src, const Yield &envelope) {
+        return std::any_of(src.begin(), src.end(), [&](const Candidate &candidate) {
             return !candidate.cp_counts.empty() &&
                    candidate.cp_counts.begin()->first >= envelope.cp &&
                    candidate.yield.pt >= envelope.pt && candidate.yield.shop >= envelope.shop;
         });
+    };
+    auto finite_envelope_covered = [&](const Yield &envelope) {
+        return finite_envelope_covered_in(pool, envelope);
     };
     NativeScoreBound score_bound;
     if (!fixed_rank) {
@@ -420,15 +485,17 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
         }
     }
     const size_t snapshot_count = engine.snapshots().size();
-    auto retain = [&](Formation formation, double pt, double drop, double power = -1.0) {
+    auto retain_into = [&](std::vector<Candidate> &out_pool, PhaseSearchStats &out_stats,
+                           bool &out_complete, Formation formation, double pt, double drop,
+                           double power = -1.0) {
         if (options.method != "exact" && !evaluated.insert(formation_key(formation)).second) {
-            ++stats.duplicate_formations;
+            ++out_stats.duplicate_formations;
             return;
         }
-        ++stats.complete_formations;
+        ++out_stats.complete_formations;
         auto yield_dominated = [&](const PhaseRewards &model) {
             const Yield possible = model.calculate(pt, drop);
-            return std::any_of(pool.begin(), pool.end(), [&](const Candidate &other) {
+            return std::any_of(out_pool.begin(), out_pool.end(), [&](const Candidate &other) {
                 return dominates(other.yield, possible);
             });
         };
@@ -440,15 +507,15 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
             envelope.shop = std::max(envelope.shop, possible.shop);
         }
         const bool envelope_dominated =
-            std::any_of(pool.begin(), pool.end(),
+            std::any_of(out_pool.begin(), out_pool.end(),
                         [&](const Candidate &other) { return dominates(other.yield, envelope); });
         if (finite_random_cp
-                ? finite_envelope_covered(envelope)
+                ? finite_envelope_covered_in(out_pool, envelope)
                 : (fixed_rank     ? yield_dominated(reward_models[rank - 2])
                    : mean_rewards ? envelope_dominated
                                   : std::all_of(reward_models.begin(), reward_models.end(),
                                                 yield_dominated))) {
-            ++stats.dominated_before_evaluation;
+            ++out_stats.dominated_before_evaluation;
             return;
         }
         auto retain_score = [&](Evaluation score, Formation scored_formation,
@@ -497,44 +564,44 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
                        (!finite_random_cp || cp_dominates(lhs, rhs));
             };
             bool dominated = false;
-            for (const auto &other : pool)
+            for (const auto &other : out_pool)
                 if (covers(other, c)) {
                     dominated = true;
                     if (finite_random_cp)
-                        ++stats.cp_distribution_pruned_candidates;
+                        ++out_stats.cp_distribution_pruned_candidates;
                     break;
                 }
             if (dominated)
                 return;
-            pool.erase(std::remove_if(pool.begin(), pool.end(),
-                                      [&](const Candidate &o) {
-                                          const bool removed = covers(c, o);
-                                          if (removed && finite_random_cp)
-                                              ++stats.cp_distribution_pruned_candidates;
-                                          return removed;
-                                      }),
-                       pool.end());
+            out_pool.erase(std::remove_if(out_pool.begin(), out_pool.end(),
+                                          [&](const Candidate &o) {
+                                              const bool removed = covers(c, o);
+                                              if (removed && finite_random_cp)
+                                                  ++out_stats.cp_distribution_pruned_candidates;
+                                              return removed;
+                                          }),
+                           out_pool.end());
 
-            auto equal = std::find_if(pool.begin(), pool.end(), [&](const Candidate &o) {
+            auto equal = std::find_if(out_pool.begin(), out_pool.end(), [&](const Candidate &o) {
                 return (!finite_random_cp || o.cp_distribution == c.cp_distribution) &&
                        o.yield.cp == c.yield.cp && o.yield.pt == c.yield.pt &&
                        o.yield.shop == c.yield.shop;
             });
-            if (equal == pool.end())
-                pool.push_back(std::move(c));
+            if (equal == out_pool.end())
+                out_pool.push_back(std::move(c));
             else if (c.score.index > equal->score.index)
                 *equal = std::move(c);
         };
         EvalOptions evaluation_options;
         evaluation_options.calculate_score = !fixed_rank;
         if (fixed_rank) {
-            ++stats.index_evaluations;
+            ++out_stats.index_evaluations;
             retain_score(engine.evaluate(formation, evaluation_options), formation);
             return;
         }
         if (mean_rewards) {
             double s_base = -1.0;
-            double s_upper = stats.score_ceiling;
+            double s_upper = out_stats.score_ceiling;
             int64_t f_power = power >= 0 ? static_cast<int64_t>(power) : -1;
             const bool leader_formation = engine.rules().leader_has_formation_conditions(
                 *engine.index().member_by_id.at(formation.leader));
@@ -599,12 +666,12 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
             }
             const bool range_dominated =
                 finite_random_cp
-                    ? finite_envelope_covered(range_envelope)
-                    : std::any_of(pool.begin(), pool.end(), [&](const Candidate &other) {
+                    ? finite_envelope_covered_in(out_pool, range_envelope)
+                    : std::any_of(out_pool.begin(), out_pool.end(), [&](const Candidate &other) {
                           return dominates(other.yield, range_envelope);
                       });
             if (range_dominated) {
-                ++stats.dominated_before_evaluation;
+                ++out_stats.dominated_before_evaluation;
                 return;
             }
             int orders = 1;
@@ -615,8 +682,8 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
                 const Yield exact_yield =
                     reward_models[static_cast<size_t>(rank_lower - 2)].calculate(pt, drop);
                 Evaluation representative = engine.evaluate_mean(formation, false);
-                ++stats.index_evaluations;
-                ++stats.absolute_score_evaluations;
+                ++out_stats.index_evaluations;
+                ++out_stats.absolute_score_evaluations;
                 Json distribution = Json::array();
                 Json row = Json::object();
                 row.set("rank", Json(rank_lower));
@@ -639,8 +706,8 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
                 formation, [&](double total, double index, const std::vector<int> &permutation) {
                     if (expired())
                         return false;
-                    ++stats.index_evaluations;
-                    ++stats.absolute_score_evaluations;
+                    ++out_stats.index_evaluations;
+                    ++out_stats.absolute_score_evaluations;
                     if (index < min_index)
                         feasible = false;
                     int achieved = 2;
@@ -662,7 +729,7 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
                     return true;
                 });
             if (!finished) {
-                complete = false;
+                out_complete = false;
                 return;
             }
             if (count == 0 || !feasible)
@@ -677,8 +744,8 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
             rep_options.order_search = "given";
             rep_options.validate = false;
             Evaluation representative = engine.evaluate(best_formation, rep_options);
-            ++stats.index_evaluations;
-            ++stats.absolute_score_evaluations;
+            ++out_stats.index_evaluations;
+            ++out_stats.absolute_score_evaluations;
             representative.ranking_objective = "mean_score";
             representative.ranking_score = score_sum / count;
             representative.has_order = true;
@@ -712,8 +779,8 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
             formation, [&](double total, double index, const std::vector<int> &permutation) {
                 if (expired())
                     return false;
-                ++stats.index_evaluations;
-                ++stats.absolute_score_evaluations;
+                ++out_stats.index_evaluations;
+                ++out_stats.absolute_score_evaluations;
                 if (index < min_index)
                     return true;
                 int achieved = 2;
@@ -729,7 +796,7 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
                 return true;
             });
         if (!finished) {
-            complete = false;
+            out_complete = false;
             return;
         }
         for (int r = 2; r <= 7; ++r) {
@@ -737,7 +804,7 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
             if (!witness.found)
                 continue;
             const Yield y = reward_models[static_cast<size_t>(r - 2)].calculate(pt, drop);
-            if (std::any_of(pool.begin(), pool.end(),
+            if (std::any_of(out_pool.begin(), out_pool.end(),
                             [&](const Candidate &other) { return dominates(other.yield, y); }))
                 continue;
             Formation witness_formation = formation;
@@ -749,6 +816,9 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
             rep_options.validate = false;
             retain_score(engine.evaluate(witness_formation, rep_options), witness_formation);
         }
+    };
+    auto retain = [&](Formation formation, double pt, double drop, double power = -1.0) {
+        retain_into(pool, stats, complete, std::move(formation), pt, drop, power);
     };
     if (options.method == "exact") {
         if (engine.members().size() < static_cast<size_t>(engine.team_size()) ||
@@ -900,10 +970,6 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
             if (!ceiling.results.empty() && ceiling.audit.at("theoretical_max_certified").as_bool())
                 stats.score_ceiling = *ceiling.results[0].ranking_score;
         }
-        Formation formation;
-        const Member *leader = nullptr;
-        const std::vector<std::vector<int64_t>> *power_matrix = nullptr;
-        std::vector<size_t> scoped_members;
         std::vector<double> snapshot_pt, snapshot_drop;
         for (const Snapshot *snap : engine.snapshots()) {
             snapshot_pt.push_back(snapshot_bonuses.at(snap->id).pt);
@@ -946,253 +1012,84 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
         };
         const auto pt_order = descending([&](size_t snap) { return snapshot_pt[snap]; });
         const auto drop_order = descending([&](size_t snap) { return snapshot_drop[snap]; });
-        std::vector<std::vector<std::vector<size_t>>> power_order, gain_order;
+        std::vector<std::vector<std::vector<size_t>>> gain_order;
         if (score_bound.enabled) {
-            power_order.resize(leaders.size());
             gain_order.resize(engine.members().size());
-            for (size_t l = 0; l < leaders.size(); ++l) {
-                const auto &matrix = engine.power_matrix(engine.member_pos(leaders[l]->id));
-                for (size_t m = 0; m < engine.members().size(); ++m)
-                    power_order[l].push_back(
-                        descending([&](size_t snap) { return matrix[m][snap]; }));
-            }
             for (size_t m = 0; m < engine.members().size(); ++m)
                 for (int k = 0; k < engine.team_size(); ++k)
                     gain_order[m].push_back(descending([&](size_t snap) {
                         return score_bound.gains[m * snapshot_count + snap][k];
                     }));
         }
+        const bool distinct_snapshots = engine.problem().constraints.distinct_snapshots;
         std::vector<size_t> required_positions;
-        std::vector<unsigned> snapshot_uses(snapshot_count);
+        std::vector<char> is_required_snap(snapshot_count, 0);
         bool unavailable_required_snapshot = false;
         for (int64_t id : required_snapshot_ids) {
             auto found = std::find_if(engine.snapshots().begin(), engine.snapshots().end(),
                                       [&](const Snapshot *snap) { return snap->id == id; });
             if (found == engine.snapshots().end())
                 unavailable_required_snapshot = true;
-            else
-                required_positions.push_back(found - engine.snapshots().begin());
+            else {
+                const size_t pos = static_cast<size_t>(found - engine.snapshots().begin());
+                required_positions.push_back(pos);
+                is_required_snap[pos] = 1;
+            }
+        }
+        bool monotone_rewards = fixed_rank;
+        if (!fixed_rank) {
+            monotone_rewards = true;
+            for (size_t r = 0; r + 1 < reward_models.size() && monotone_rewards; ++r) {
+                const auto &lhs = reward_models[r];
+                const auto &rhs = reward_models[r + 1];
+                if (lhs.base_pt > rhs.base_pt || lhs.base_cp > rhs.base_cp) {
+                    monotone_rewards = false;
+                    break;
+                }
+                if (lhs.items.empty())
+                    continue;
+                if (lhs.items.size() != rhs.items.size()) {
+                    monotone_rewards = false;
+                    break;
+                }
+                auto a_items = lhs.items;
+                auto b_items = rhs.items;
+                auto item_cmp = [](const PhaseRewards::Item &x, const PhaseRewards::Item &y) {
+                    return x.probability != y.probability ? x.probability < y.probability
+                                                          : x.count < y.count;
+                };
+                std::sort(a_items.begin(), a_items.end(), item_cmp);
+                std::sort(b_items.begin(), b_items.end(), item_cmp);
+                for (size_t idx = 0; idx < a_items.size(); ++idx) {
+                    if (a_items[idx].count > b_items[idx].count ||
+                        a_items[idx].probability > b_items[idx].probability) {
+                        monotone_rewards = false;
+                        break;
+                    }
+                }
+            }
+        }
+        const size_t team_sz = static_cast<size_t>(engine.team_size());
+        const size_t class_keep_cap = distinct_snapshots ? team_sz : size_t{1};
+        const auto &durations_grid = engine.durations();
+        std::vector<std::vector<int>> snap_class_of(
+            engine.members().size(), std::vector<int>(snapshot_count, 0));
+        std::vector<size_t> num_snap_classes(engine.members().size(), 0);
+        for (size_t m = 0; m < engine.members().size(); ++m) {
+            std::map<std::tuple<int64_t, double, double>, int> class_ids;
+            for (size_t s = 0; s < snapshot_count; ++s) {
+                auto key = std::make_tuple(durations_grid[m][s], snapshot_pt[s], snapshot_drop[s]);
+                auto [it, added] =
+                    class_ids.try_emplace(key, static_cast<int>(num_snap_classes[m]));
+                if (added)
+                    ++num_snap_classes[m];
+                snap_class_of[m][s] = it->second;
+            }
         }
         const size_t mask_count = score_bound.enabled ? size_t{1} << engine.team_size() : 0;
-        std::vector<std::vector<double>> selected_dp(
-            engine.team_size() + 1,
-            std::vector<double>(mask_count, -std::numeric_limits<double>::infinity()));
-        if (score_bound.enabled)
-            selected_dp[0][0] = 0;
         std::vector<std::vector<size_t>> trigger_masks(engine.team_size() + 1);
         for (size_t mask = 0; mask < mask_count; ++mask)
             trigger_masks[__builtin_popcount(static_cast<unsigned>(mask))].push_back(mask);
-        std::vector<size_t> selected_snapshots(engine.team_size());
-        std::vector<double> group_pt(engine.team_size() + 1), group_drop(engine.team_size() + 1);
-        size_t selected_leader = 0;
-        double group_gain_upper = 0;
-        const bool distinct_snapshots = engine.problem().constraints.distinct_snapshots;
-        auto first_available = [&](const std::vector<size_t> &order) {
-            for (size_t snap : order)
-                if (!distinct_snapshots || !snapshot_uses[snap])
-                    return snap;
-            return snapshot_count;
-        };
-        auto snapshot_bonus = [&](const std::vector<size_t> &order,
-                                  const std::vector<double> &values, size_t remaining) {
-            if (!remaining)
-                return 0.0;
-            if (!distinct_snapshots)
-                return upwards(values[order.front()] * remaining);
-            double sum = 0;
-            for (size_t snap : order)
-                if (!snapshot_uses[snap]) {
-                    sum += values[snap];
-                    if (!--remaining)
-                        break;
-                }
-            return upwards(sum);
-        };
-        std::vector<double> work_dp(mask_count), next_dp(mask_count);
-        std::vector<std::vector<double>> future_gain_buf(
-            static_cast<size_t>(engine.team_size()),
-            std::vector<double>(static_cast<size_t>(engine.team_size())));
-        std::vector<std::vector<double>> cond_rows_buf(
-            static_cast<size_t>(engine.team_size()),
-            std::vector<double>(static_cast<size_t>(engine.team_size())));
-        auto cached_prunable = [&](size_t depth, double pt, double drop, double selected_power) {
-            ++stats.bound_nodes;
-            ++stats.cached_snapshot_nodes;
-            const size_t remaining = engine.team_size() - depth;
-            const size_t missing_required =
-                std::count_if(required_positions.begin(), required_positions.end(),
-                              [&](size_t snap) { return !snapshot_uses[snap]; });
-            if (unavailable_required_snapshot || missing_required > remaining ||
-                (distinct_snapshots && snapshot_count - depth < remaining)) {
-                ++stats.infeasible_branches;
-                return true;
-            }
-            const double upper_pt =
-                upwards(pt + group_pt[depth] + snapshot_bonus(pt_order, snapshot_pt, remaining));
-            const double upper_drop = upwards(drop + group_drop[depth] +
-                                              snapshot_bonus(drop_order, snapshot_drop, remaining));
-            auto covered_score = [&](double score) {
-                if (!reward_covered(upper_pt, upper_drop, score))
-                    return false;
-                ++stats.reward_pruned_branches;
-                return true;
-            };
-            if (covered_score(stats.score_ceiling))
-                return true;
-            if (!score_bound.enabled)
-                return false;
-            double power = selected_power;
-            for (size_t i = depth; i < scoped_members.size(); ++i) {
-                const size_t m = scoped_members[i];
-                power += (*power_matrix)[m][first_available(power_order[selected_leader][m])];
-            }
-            const double upper_power = upwards(power);
-            auto score_upper = [&](double gain) {
-                return NativeScoreBound::upper(upper_power, upwards(gain), score_bound.base,
-                                               score_bound.max_power, engine.team_size(),
-                                               engine.chart().times.size());
-            };
-            if (covered_score(score_upper(group_gain_upper)))
-                return true;
-            auto &dp = selected_dp[depth];
-            std::fill(dp.begin(), dp.end(), -std::numeric_limits<double>::infinity());
-            const auto &last_gain = score_bound.gains[scoped_members[depth - 1] * snapshot_count +
-                                                      selected_snapshots[depth - 1]];
-            for (size_t mask : trigger_masks[depth - 1])
-                for (int k = 0; k < engine.team_size(); ++k)
-                    if (!(mask & (size_t{1} << k)))
-                        dp[mask | (size_t{1} << k)] =
-                            std::max(dp[mask | (size_t{1} << k)],
-                                     selected_dp[depth - 1][mask] + last_gain[k]);
-            auto completion_gain = [&](const std::vector<std::vector<double>> &rows,
-                                       size_t row_count) {
-                std::copy(dp.begin(), dp.end(), work_dp.begin());
-                for (size_t i = 0; i < row_count; ++i) {
-                    std::fill(next_dp.begin(), next_dp.end(),
-                              -std::numeric_limits<double>::infinity());
-                    for (size_t mask : trigger_masks[depth + i])
-                        for (int k = 0; k < engine.team_size(); ++k)
-                            if (!(mask & (size_t{1} << k)))
-                                next_dp[mask | (size_t{1} << k)] = std::max(
-                                    next_dp[mask | (size_t{1} << k)], work_dp[mask] + rows[i][k]);
-                    work_dp.swap(next_dp);
-                }
-                return work_dp.back();
-            };
-            for (size_t i = depth; i < scoped_members.size(); ++i) {
-                const size_t m = scoped_members[i];
-                for (int k = 0; k < engine.team_size(); ++k) {
-                    const size_t snap = first_available(gain_order[m][k]);
-                    future_gain_buf[i - depth][k] = score_bound.gains[m * snapshot_count + snap][k];
-                }
-            }
-            const double upper_score = score_upper(completion_gain(future_gain_buf, remaining));
-            if (covered_score(upper_score))
-                return true;
-            if (mean_rewards)
-                return false;
-            if (remaining < 2 || depth > 2)
-                return false;
-            ++stats.coupled_bound_nodes;
-            auto axis_value = [](const Yield &y, int axis) {
-                return axis == 0 ? y.cp : axis == 1 ? y.pt : y.shop;
-            };
-            for (const auto &[thr_rank, threshold] : reward_thresholds) {
-                if (threshold > std::min(upper_score, stats.score_ceiling))
-                    continue;
-                const auto &model = reward_models[thr_rank - 2];
-                const Yield upper_yield = model.calculate(upper_pt, upper_drop);
-                if (covered(upper_yield))
-                    continue;
-                bool rank_covered = false;
-                for (const auto &witness : pool) {
-                    bool can_escape = false;
-                    for (int axis = 0; axis < 3 && !can_escape; ++axis) {
-                        if (axis_value(upper_yield, axis) <= axis_value(witness.yield, axis))
-                            continue;
-                        double conditional_power = selected_power;
-                        for (size_t r = 0; r < remaining; ++r)
-                            std::fill(cond_rows_buf[r].begin(), cond_rows_buf[r].end(), 0.0);
-                        bool feasible = true;
-                        const double other_pt =
-                            snapshot_bonus(pt_order, snapshot_pt, remaining - 1);
-                        const double other_drop =
-                            snapshot_bonus(drop_order, snapshot_drop, remaining - 1);
-                        for (size_t i = depth; i < scoped_members.size(); ++i) {
-                            const size_t m = scoped_members[i];
-                            double best_power = -1;
-                            for (size_t snap = 0; snap < snapshot_count; ++snap) {
-                                if (distinct_snapshots && snapshot_uses[snap])
-                                    continue;
-                                const Yield edge_yield = model.calculate(
-                                    upwards(pt + group_pt[depth] + snapshot_pt[snap] + other_pt),
-                                    upwards(drop + group_drop[depth] + snapshot_drop[snap] +
-                                            other_drop));
-                                if (axis_value(edge_yield, axis) <= axis_value(witness.yield, axis))
-                                    continue;
-                                best_power = std::max(best_power, double((*power_matrix)[m][snap]));
-                                for (int k = 0; k < engine.team_size(); ++k)
-                                    cond_rows_buf[i - depth][k] =
-                                        std::max(cond_rows_buf[i - depth][k],
-                                                 score_bound.gains[m * snapshot_count + snap][k]);
-                            }
-                            if (best_power < 0) {
-                                feasible = false;
-                                break;
-                            }
-                            conditional_power += best_power;
-                        }
-                        if (feasible &&
-                            NativeScoreBound::upper(
-                                upwards(conditional_power),
-                                upwards(completion_gain(cond_rows_buf, remaining)),
-                                score_bound.base, score_bound.max_power, engine.team_size(),
-                                engine.chart().times.size()) >= threshold)
-                            can_escape = true;
-                    }
-                    if (!can_escape) {
-                        rank_covered = true;
-                        break;
-                    }
-                }
-                if (!rank_covered)
-                    return false;
-            }
-            ++stats.coupled_pruned_branches;
-            ++stats.reward_pruned_branches;
-            return true;
-        };
-        std::function<void(size_t, double, double, double)> snapshots;
-        snapshots = [&](size_t depth, double pt, double drop, double power) {
-            if (expired()) {
-                complete = false;
-                return;
-            }
-            if (depth && cached_prunable(depth, pt, drop, power))
-                return;
-            if (depth == scoped_members.size()) {
-                retain(formation, pt, drop, score_bound.enabled ? power : -1.0);
-                return;
-            }
-            const size_t m = scoped_members[depth];
-            for (size_t snap = 0; snap < snapshot_count; ++snap) {
-                if (distinct_snapshots && snapshot_uses[snap])
-                    continue;
-                const auto &mb = member_bonuses.at(engine.members()[m]->id);
-                const auto &sb = snapshot_bonuses.at(engine.snapshots()[snap]->id);
-                formation.slots.push_back(Slot{engine.members()[m]->id,
-                                               engine.snapshots()[snap]->id,
-                                               static_cast<int>(depth) + 1});
-                selected_snapshots[depth] = snap;
-                ++snapshot_uses[snap];
-                snapshots(depth + 1, pt + mb.pt + sb.pt, drop + mb.drop + sb.drop,
-                          score_bound.enabled ? power + (*power_matrix)[m][snap] : 0);
-                --snapshot_uses[snap];
-                formation.slots.pop_back();
-                if (!complete)
-                    return;
-            }
-        };
         std::vector<std::vector<double>> suffix_pt(engine.members().size() + 1),
             suffix_drop(engine.members().size() + 1);
         for (size_t first = 0; first <= engine.members().size(); ++first) {
@@ -1237,124 +1134,699 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
                     suffix_gain[first].push_back(top_sum(values, count));
             }
         }
-        std::function<void(size_t, double, double)> groups;
-        groups = [&](size_t first, double pt, double drop) {
-            if (expired()) {
-                complete = false;
-                return;
-            }
-            const size_t remaining = engine.team_size() - scoped_members.size();
-            if (remaining >= suffix_pt[first].size())
-                return;
-            double upper_score = stats.score_ceiling;
-            if (remaining && score_bound.enabled) {
-                double prefix_gain = suffix_gain[first][remaining];
-                for (size_t m : scoped_members) {
-                    double best = 0;
+        const auto &base_matrix = engine.base_power_matrix();
+        std::vector<char> leader_is_formation(leaders.size(), 0);
+        for (size_t l = 0; l < leaders.size(); ++l)
+            leader_is_formation[l] =
+                engine.rules().leader_has_formation_conditions(*leaders[l]) ? 1 : 0;
+        const std::vector<Candidate> initial_pool = pool;
+        const double fixed_score_ceiling = stats.score_ceiling;
+        const bool fixed_score_bound_enabled = stats.score_bound_enabled;
+        struct WorkerResult {
+            std::vector<Candidate> w_pool;
+            PhaseSearchStats w_stats;
+            bool w_complete = true;
+        };
+        auto run_exact_worker = [&](const std::vector<size_t> &root_members,
+                                    WorkerResult &res) {
+            res.w_pool = initial_pool;
+            res.w_stats.score_bound_enabled = fixed_score_bound_enabled;
+            res.w_stats.score_ceiling = fixed_score_ceiling;
+            res.w_complete = true;
+            auto &w_pool = res.w_pool;
+            auto &w_stats = res.w_stats;
+            auto &w_complete = res.w_complete;
+            auto w_covered = [&](const Yield &y) {
+                return std::any_of(w_pool.begin(), w_pool.end(), [&](const Candidate &c) {
+                    return c.yield.cp >= y.cp && c.yield.pt >= y.pt && c.yield.shop >= y.shop;
+                });
+            };
+            auto w_reward_covered = [&](double pt, double drop, double upper_score) {
+                if (w_pool.empty())
+                    return false;
+                if (fixed_rank)
+                    return w_covered(reward_models[rank - 2].calculate(pt, drop));
+                upper_score = std::min(upper_score, fixed_score_ceiling);
+                if (mean_rewards) {
+                    Yield envelope;
+                    for (const auto &[thr_rank, threshold] : reward_thresholds) {
+                        if (threshold > upper_score)
+                            continue;
+                        const Yield y = reward_models[thr_rank - 2].calculate(pt, drop);
+                        envelope.cp = std::max(envelope.cp, y.cp);
+                        envelope.pt = std::max(envelope.pt, y.pt);
+                        envelope.shop = std::max(envelope.shop, y.shop);
+                    }
+                    if (finite_random_cp) {
+                        const bool pruned = finite_envelope_covered_in(w_pool, envelope);
+                        if (pruned)
+                            ++w_stats.cp_distribution_pruned_branches;
+                        return pruned;
+                    }
+                    return w_covered(envelope);
+                }
+                for (const auto &[thr_rank, threshold] : reward_thresholds)
+                    if (threshold <= upper_score &&
+                        !w_covered(reward_models[thr_rank - 2].calculate(pt, drop)))
+                        return false;
+                return true;
+            };
+            std::vector<unsigned> snapshot_uses(snapshot_count, 0);
+            std::vector<std::vector<double>> selected_dp(
+                engine.team_size() + 1,
+                std::vector<double>(mask_count, -std::numeric_limits<double>::infinity()));
+            if (score_bound.enabled)
+                selected_dp[0][0] = 0;
+            std::vector<size_t> selected_snapshots(team_sz, 0);
+            std::vector<double> group_pt(team_sz + 1, 0.0), group_drop(team_sz + 1, 0.0);
+            std::vector<double> work_dp(mask_count), next_dp(mask_count);
+            std::vector<std::vector<double>> future_gain_buf(
+                team_sz, std::vector<double>(team_sz, 0.0));
+            std::vector<std::vector<double>> cond_rows_buf(
+                team_sz, std::vector<double>(team_sz, 0.0));
+            std::vector<std::vector<int64_t>> exact_power(
+                team_sz, std::vector<int64_t>(snapshot_count, 0));
+            std::vector<std::vector<size_t>> allowed_snaps(team_sz);
+            std::vector<std::vector<size_t>> class_top_buf;
+            std::vector<size_t> scoped_members;
+            scoped_members.reserve(team_sz);
+            Formation formation;
+            double group_gain_upper = 0;
+            auto first_available = [&](const std::vector<size_t> &order) {
+                for (size_t snap : order)
+                    if (!distinct_snapshots || !snapshot_uses[snap])
+                        return snap;
+                return snapshot_count;
+            };
+            auto snapshot_bonus = [&](const std::vector<size_t> &order,
+                                      const std::vector<double> &values, size_t remaining) {
+                if (!remaining)
+                    return 0.0;
+                if (!distinct_snapshots)
+                    return upwards(values[order.front()] * remaining);
+                double sum = 0;
+                for (size_t snap : order)
+                    if (!snapshot_uses[snap]) {
+                        sum += values[snap];
+                        if (!--remaining)
+                            break;
+                    }
+                return upwards(sum);
+            };
+            auto cached_prunable = [&](size_t depth, double pt, double drop,
+                                       double selected_power) {
+                ++w_stats.bound_nodes;
+                ++w_stats.cached_snapshot_nodes;
+                const size_t remaining = team_sz - depth;
+                const size_t missing_required =
+                    std::count_if(required_positions.begin(), required_positions.end(),
+                                  [&](size_t snap) { return !snapshot_uses[snap]; });
+                if (unavailable_required_snapshot || missing_required > remaining ||
+                    (distinct_snapshots && snapshot_count - depth < remaining)) {
+                    ++w_stats.infeasible_branches;
+                    return true;
+                }
+                const double upper_pt =
+                    upwards(pt + group_pt[depth] + snapshot_bonus(pt_order, snapshot_pt, remaining));
+                const double upper_drop = upwards(
+                    drop + group_drop[depth] + snapshot_bonus(drop_order, snapshot_drop, remaining));
+                auto covered_score = [&](double score) {
+                    if (!w_reward_covered(upper_pt, upper_drop, score))
+                        return false;
+                    ++w_stats.reward_pruned_branches;
+                    return true;
+                };
+                if (covered_score(fixed_score_ceiling))
+                    return true;
+                if (!score_bound.enabled)
+                    return false;
+                double power = selected_power;
+                for (size_t i = depth; i < scoped_members.size(); ++i) {
+                    bool found_snap = false;
+                    for (size_t snap : allowed_snaps[i]) {
+                        if (!distinct_snapshots || !snapshot_uses[snap]) {
+                            power += static_cast<double>(exact_power[i][snap]);
+                            found_snap = true;
+                            break;
+                        }
+                    }
+                    if (!found_snap) {
+                        ++w_stats.infeasible_branches;
+                        return true;
+                    }
+                }
+                const double upper_power = upwards(power);
+                auto score_upper = [&](double gain) {
+                    return NativeScoreBound::upper(upper_power, upwards(gain), score_bound.base,
+                                                   score_bound.max_power, engine.team_size(),
+                                                   engine.chart().times.size());
+                };
+                if (covered_score(score_upper(group_gain_upper)))
+                    return true;
+                auto &dp = selected_dp[depth];
+                std::fill(dp.begin(), dp.end(), -std::numeric_limits<double>::infinity());
+                const auto &last_gain =
+                    score_bound.gains[scoped_members[depth - 1] * snapshot_count +
+                                      selected_snapshots[depth - 1]];
+                for (size_t mask : trigger_masks[depth - 1])
                     for (int k = 0; k < engine.team_size(); ++k)
-                        best = std::max(best, member_gains[m][k]);
-                    prefix_gain += best;
-                }
-                double power_upper = 0;
-                for (size_t l = 0; l < leaders.size(); ++l) {
-                    double power = suffix_power[l][first][remaining];
-                    for (size_t m : scoped_members)
-                        power += max_power[l][m];
-                    power_upper = std::max(power_upper, power);
-                }
-                upper_score = std::min(
-                    upper_score,
-                    NativeScoreBound::upper(upwards(power_upper), upwards(prefix_gain),
-                                            score_bound.base, score_bound.max_power,
-                                            engine.team_size(), engine.chart().times.size()));
-            }
-            if (remaining &&
-                reward_covered(upwards(pt + suffix_pt[first][remaining] + max_pt),
-                               upwards(drop + suffix_drop[first][remaining] + max_drop),
-                               upper_score)) {
-                ++stats.pruned_member_prefixes;
-                return;
-            }
-            if (scoped_members.size() == static_cast<size_t>(engine.team_size())) {
-                ++stats.member_groups;
-                for (int64_t required : required_member_ids)
-                    if (std::none_of(scoped_members.begin(), scoped_members.end(),
-                                     [&](size_t m) { return engine.members()[m]->id == required; }))
-                        return;
-                std::vector<size_t> eligible_leaders;
-                for (size_t l = 0; l < leaders.size(); ++l)
-                    if (std::any_of(scoped_members.begin(), scoped_members.end(), [&](size_t m) {
-                            return engine.members()[m]->id == leaders[l]->id;
-                        }))
-                        eligible_leaders.push_back(l);
-                if (eligible_leaders.empty())
-                    return;
-                double upper_pt = upwards(pt + max_pt), upper_drop = upwards(drop + max_drop);
-                bool bounded = reward_covered(upper_pt, upper_drop, stats.score_ceiling);
-                if (!bounded && score_bound.enabled) {
-                    double power = 0;
-                    for (size_t l : eligible_leaders) {
-                        double sum = 0;
-                        for (size_t m : scoped_members)
-                            sum += max_power[l][m];
-                        power = std::max(power, sum);
+                        if (!(mask & (size_t{1} << k)))
+                            dp[mask | (size_t{1} << k)] =
+                                std::max(dp[mask | (size_t{1} << k)],
+                                         selected_dp[depth - 1][mask] + last_gain[k]);
+                auto completion_gain = [&](const std::vector<std::vector<double>> &rows,
+                                           size_t row_count) {
+                    std::copy(dp.begin(), dp.end(), work_dp.begin());
+                    for (size_t i = 0; i < row_count; ++i) {
+                        std::fill(next_dp.begin(), next_dp.end(),
+                                  -std::numeric_limits<double>::infinity());
+                        for (size_t mask : trigger_masks[depth + i])
+                            for (int k = 0; k < engine.team_size(); ++k)
+                                if (!(mask & (size_t{1} << k)))
+                                    next_dp[mask | (size_t{1} << k)] =
+                                        std::max(next_dp[mask | (size_t{1} << k)],
+                                                 work_dp[mask] + rows[i][k]);
+                        work_dp.swap(next_dp);
                     }
-                    std::vector<double> dp(size_t{1} << engine.team_size(),
-                                           -std::numeric_limits<double>::infinity());
-                    dp[0] = 0;
-                    for (size_t mask = 0; mask + 1 < dp.size(); ++mask) {
-                        size_t m = scoped_members[__builtin_popcount(static_cast<unsigned>(mask))];
+                    return work_dp.back();
+                };
+                for (size_t i = depth; i < scoped_members.size(); ++i) {
+                    const size_t m = scoped_members[i];
+                    for (int k = 0; k < engine.team_size(); ++k) {
+                        const size_t snap = first_available(gain_order[m][k]);
+                        future_gain_buf[i - depth][k] =
+                            score_bound.gains[m * snapshot_count + snap][k];
+                    }
+                }
+                const double upper_score = score_upper(completion_gain(future_gain_buf, remaining));
+                if (covered_score(upper_score))
+                    return true;
+                if (mean_rewards)
+                    return false;
+                if (remaining < 2 || depth > 2)
+                    return false;
+                ++w_stats.coupled_bound_nodes;
+                auto axis_value = [](const Yield &y, int axis) {
+                    return axis == 0 ? y.cp : axis == 1 ? y.pt : y.shop;
+                };
+                for (const auto &[thr_rank, threshold] : reward_thresholds) {
+                    if (threshold > std::min(upper_score, fixed_score_ceiling))
+                        continue;
+                    const auto &model = reward_models[thr_rank - 2];
+                    const Yield upper_yield = model.calculate(upper_pt, upper_drop);
+                    if (w_covered(upper_yield))
+                        continue;
+                    bool rank_covered = false;
+                    for (const auto &witness : w_pool) {
+                        bool can_escape = false;
+                        for (int axis = 0; axis < 3 && !can_escape; ++axis) {
+                            if (axis_value(upper_yield, axis) <= axis_value(witness.yield, axis))
+                                continue;
+                            double conditional_power = selected_power;
+                            for (size_t r = 0; r < remaining; ++r)
+                                std::fill(cond_rows_buf[r].begin(), cond_rows_buf[r].end(), 0.0);
+                            bool feasible = true;
+                            const double other_pt =
+                                snapshot_bonus(pt_order, snapshot_pt, remaining - 1);
+                            const double other_drop =
+                                snapshot_bonus(drop_order, snapshot_drop, remaining - 1);
+                            for (size_t i = depth; i < scoped_members.size(); ++i) {
+                                const size_t m = scoped_members[i];
+                                double best_power = -1;
+                                for (size_t snap : allowed_snaps[i]) {
+                                    if (distinct_snapshots && snapshot_uses[snap])
+                                        continue;
+                                    const Yield edge_yield = model.calculate(
+                                        upwards(pt + group_pt[depth] + snapshot_pt[snap] +
+                                                other_pt),
+                                        upwards(drop + group_drop[depth] + snapshot_drop[snap] +
+                                                other_drop));
+                                    if (axis_value(edge_yield, axis) <=
+                                        axis_value(witness.yield, axis))
+                                        continue;
+                                    best_power = std::max(
+                                        best_power, static_cast<double>(exact_power[i][snap]));
+                                    for (int k = 0; k < engine.team_size(); ++k)
+                                        cond_rows_buf[i - depth][k] =
+                                            std::max(cond_rows_buf[i - depth][k],
+                                                     score_bound.gains[m * snapshot_count + snap]
+                                                                      [k]);
+                                }
+                                if (best_power < 0) {
+                                    feasible = false;
+                                    break;
+                                }
+                                conditional_power += best_power;
+                            }
+                            if (feasible &&
+                                NativeScoreBound::upper(
+                                    upwards(conditional_power),
+                                    upwards(completion_gain(cond_rows_buf, remaining)),
+                                    score_bound.base, score_bound.max_power, engine.team_size(),
+                                    engine.chart().times.size()) >= threshold)
+                                can_escape = true;
+                        }
+                        if (!can_escape) {
+                            rank_covered = true;
+                            break;
+                        }
+                    }
+                    if (!rank_covered)
+                        return false;
+                }
+                ++w_stats.coupled_pruned_branches;
+                ++w_stats.reward_pruned_branches;
+                return true;
+            };
+            std::function<void(size_t, double, double, double)> snapshots;
+            snapshots = [&](size_t depth, double pt, double drop, double power) {
+                if (expired()) {
+                    w_complete = false;
+                    return;
+                }
+                if (depth && cached_prunable(depth, pt, drop, power))
+                    return;
+                if (depth == scoped_members.size()) {
+                    retain_into(w_pool, w_stats, w_complete, formation, pt, drop,
+                                score_bound.enabled ? power : -1.0);
+                    return;
+                }
+                const size_t m = scoped_members[depth];
+                for (size_t snap : allowed_snaps[depth]) {
+                    if (distinct_snapshots && snapshot_uses[snap])
+                        continue;
+                    const auto &mb = member_bonuses.at(engine.members()[m]->id);
+                    const auto &sb = snapshot_bonuses.at(engine.snapshots()[snap]->id);
+                    formation.slots.push_back(Slot{engine.members()[m]->id,
+                                                   engine.snapshots()[snap]->id,
+                                                   static_cast<int>(depth) + 1});
+                    selected_snapshots[depth] = snap;
+                    ++snapshot_uses[snap];
+                    snapshots(depth + 1, pt + mb.pt + sb.pt, drop + mb.drop + sb.drop,
+                              score_bound.enabled ? power + static_cast<double>(exact_power[depth][snap])
+                                                  : 0.0);
+                    --snapshot_uses[snap];
+                    formation.slots.pop_back();
+                    if (!w_complete)
+                        return;
+                }
+            };
+            auto build_allowed_snaps = [&](size_t leader_idx,
+                                           const std::vector<const Member *> &team) {
+                const bool has_cond = leader_is_formation[leader_idx] != 0;
+                const int leader_pos = engine.member_pos(leaders[leader_idx]->id);
+                const PowerMatrix *leader_matrix =
+                    (!has_cond && score_bound.enabled) ? &engine.power_matrix(leader_pos) : nullptr;
+                for (size_t row = 0; row < team_sz; ++row) {
+                    const size_t m = scoped_members[row];
+                    const int64_t leader_delta =
+                        (has_cond && score_bound.enabled)
+                            ? engine.leader_power_delta(static_cast<size_t>(leader_pos), m, &team)
+                            : 0;
+                    for (size_t s = 0; s < snapshot_count; ++s) {
+                        exact_power[row][s] =
+                            score_bound.enabled
+                                ? (has_cond ? base_matrix[m][s] + leader_delta
+                                            : (*leader_matrix)[m][s])
+                                : 0;
+                    }
+                    auto &allowed = allowed_snaps[row];
+                    allowed.clear();
+                    if (!monotone_rewards) {
+                        allowed.reserve(snapshot_count);
+                        for (size_t s = 0; s < snapshot_count; ++s)
+                            allowed.push_back(s);
+                    } else {
+                        const size_t nc = num_snap_classes[m];
+                        if (class_top_buf.size() < nc)
+                            class_top_buf.resize(nc);
+                        for (size_t c = 0; c < nc; ++c)
+                            class_top_buf[c].clear();
+                        for (size_t s = 0; s < snapshot_count; ++s) {
+                            if (is_required_snap[s]) {
+                                allowed.push_back(s);
+                                continue;
+                            }
+                            auto &bucket = class_top_buf[static_cast<size_t>(snap_class_of[m][s])];
+                            const int64_t p = exact_power[row][s];
+                            size_t pos = bucket.size();
+                            while (pos > 0 && exact_power[row][bucket[pos - 1]] < p)
+                                --pos;
+                            if (pos < class_keep_cap) {
+                                bucket.insert(bucket.begin() + static_cast<ptrdiff_t>(pos), s);
+                                if (bucket.size() > class_keep_cap)
+                                    bucket.pop_back();
+                            }
+                        }
+                        for (size_t c = 0; c < nc; ++c)
+                            allowed.insert(allowed.end(), class_top_buf[c].begin(),
+                                           class_top_buf[c].end());
+                    }
+                    if (score_bound.enabled) {
+                        std::stable_sort(allowed.begin(), allowed.end(),
+                                         [&](size_t lhs, size_t rhs) {
+                                             return exact_power[row][lhs] > exact_power[row][rhs];
+                                         });
+                    }
+                }
+            };
+            std::function<void(size_t, double, double)> groups;
+            groups = [&](size_t first, double pt, double drop) {
+                if (expired()) {
+                    w_complete = false;
+                    return;
+                }
+                const size_t remaining = team_sz - scoped_members.size();
+                if (remaining >= suffix_pt[first].size())
+                    return;
+                double upper_score = fixed_score_ceiling;
+                if (remaining && score_bound.enabled) {
+                    double prefix_gain = suffix_gain[first][remaining];
+                    for (size_t m : scoped_members) {
+                        double best = 0;
                         for (int k = 0; k < engine.team_size(); ++k)
-                            if (!(mask & (size_t{1} << k)))
-                                dp[mask | (size_t{1} << k)] = std::max(
-                                    dp[mask | (size_t{1} << k)], dp[mask] + member_gains[m][k]);
+                            best = std::max(best, member_gains[m][k]);
+                        prefix_gain += best;
                     }
-                    group_gain_upper = dp.back();
-                    const double score = NativeScoreBound::upper(
-                        upwards(power), upwards(group_gain_upper), score_bound.base,
-                        score_bound.max_power, engine.team_size(), engine.chart().times.size());
-                    bounded = reward_covered(upper_pt, upper_drop, score);
+                    double power_upper = 0;
+                    for (size_t l = 0; l < leaders.size(); ++l) {
+                        double p = suffix_power[l][first][remaining];
+                        for (size_t m : scoped_members)
+                            p += max_power[l][m];
+                        power_upper = std::max(power_upper, p);
+                    }
+                    upper_score = std::min(
+                        upper_score,
+                        NativeScoreBound::upper(upwards(power_upper), upwards(prefix_gain),
+                                                score_bound.base, score_bound.max_power,
+                                                engine.team_size(), engine.chart().times.size()));
                 }
-                if (bounded) {
-                    ++stats.bounded_member_groups;
+                if (remaining &&
+                    w_reward_covered(upwards(pt + suffix_pt[first][remaining] + max_pt),
+                                     upwards(drop + suffix_drop[first][remaining] + max_drop),
+                                     upper_score)) {
+                    ++w_stats.pruned_member_prefixes;
                     return;
                 }
-                group_pt.back() = group_drop.back() = 0;
-                for (size_t i = scoped_members.size(); i-- > 0;) {
-                    const auto &bonus = member_bonuses.at(engine.members()[scoped_members[i]]->id);
-                    group_pt[i] = group_pt[i + 1] + bonus.pt;
-                    group_drop[i] = group_drop[i + 1] + bonus.drop;
+                if (scoped_members.size() == team_sz) {
+                    ++w_stats.member_groups;
+                    for (int64_t required : required_member_ids)
+                        if (std::none_of(scoped_members.begin(), scoped_members.end(),
+                                         [&](size_t m) {
+                                             return engine.members()[m]->id == required;
+                                         }))
+                            return;
+                    std::vector<size_t> eligible_leaders;
+                    for (size_t l = 0; l < leaders.size(); ++l)
+                        if (std::any_of(scoped_members.begin(), scoped_members.end(), [&](size_t m) {
+                                return engine.members()[m]->id == leaders[l]->id;
+                            }))
+                            eligible_leaders.push_back(l);
+                    if (eligible_leaders.empty())
+                        return;
+                    double upper_pt = upwards(pt + max_pt), upper_drop = upwards(drop + max_drop);
+                    if (w_reward_covered(upper_pt, upper_drop, fixed_score_ceiling)) {
+                        ++w_stats.bounded_member_groups;
+                        return;
+                    }
+                    if (score_bound.enabled) {
+                        std::vector<double> dp(mask_count,
+                                               -std::numeric_limits<double>::infinity());
+                        dp[0] = 0;
+                        for (size_t mask = 0; mask + 1 < dp.size(); ++mask) {
+                            size_t m =
+                                scoped_members[__builtin_popcount(static_cast<unsigned>(mask))];
+                            for (int k = 0; k < engine.team_size(); ++k)
+                                if (!(mask & (size_t{1} << k)))
+                                    dp[mask | (size_t{1} << k)] = std::max(
+                                        dp[mask | (size_t{1} << k)], dp[mask] + member_gains[m][k]);
+                        }
+                        group_gain_upper = dp.back();
+                    }
+                    std::vector<const Member *> team;
+                    team.reserve(team_sz);
+                    for (size_t m : scoped_members)
+                        team.push_back(engine.members()[m]);
+                    group_pt.back() = group_drop.back() = 0;
+                    for (size_t i = scoped_members.size(); i-- > 0;) {
+                        const auto &bonus =
+                            member_bonuses.at(engine.members()[scoped_members[i]]->id);
+                        group_pt[i] = group_pt[i + 1] + bonus.pt;
+                        group_drop[i] = group_drop[i + 1] + bonus.drop;
+                    }
+                    for (size_t l : eligible_leaders) {
+                        if (score_bound.enabled) {
+                            double exact_team_ub = 0;
+                            const bool has_cond = leader_is_formation[l] != 0;
+                            const int leader_pos = engine.member_pos(leaders[l]->id);
+                            if (has_cond) {
+                                for (size_t m : scoped_members) {
+                                    const int64_t delta = engine.leader_power_delta(
+                                        static_cast<size_t>(leader_pos), m, &team);
+                                    const int64_t base_max = *std::max_element(
+                                        base_matrix[m].begin(), base_matrix[m].end());
+                                    exact_team_ub += static_cast<double>(base_max + delta);
+                                }
+                            } else {
+                                for (size_t m : scoped_members)
+                                    exact_team_ub += max_power[l][m];
+                            }
+                            const double score = NativeScoreBound::upper(
+                                upwards(exact_team_ub), upwards(group_gain_upper), score_bound.base,
+                                score_bound.max_power, engine.team_size(),
+                                engine.chart().times.size());
+                            if (w_reward_covered(upper_pt, upper_drop, score)) {
+                                ++w_stats.bounded_member_groups;
+                                continue;
+                            }
+                        }
+                        formation.leader = leaders[l]->id;
+                        build_allowed_snaps(l, team);
+                        snapshots(0, 0, 0, 0);
+                        if (!w_complete)
+                            return;
+                    }
+                    return;
                 }
-                for (size_t l : eligible_leaders) {
-                    selected_leader = l;
-                    leader = leaders[l];
-                    formation.leader = leader->id;
-                    power_matrix = score_bound.enabled
-                                       ? &engine.power_matrix(engine.member_pos(leader->id))
-                                       : nullptr;
-                    snapshots(0, 0, 0, 0);
-                    if (!complete)
+                for (size_t m = first; m < engine.members().size(); ++m) {
+                    bool legal = true;
+                    if (engine.problem().constraints.distinct_characters)
+                        for (size_t selected : scoped_members)
+                            legal = legal && engine.members()[selected]->character !=
+                                                 engine.members()[m]->character;
+                    if (!legal)
+                        continue;
+                    const auto &bonus = member_bonuses.at(engine.members()[m]->id);
+                    scoped_members.push_back(m);
+                    groups(m + 1, pt + bonus.pt, drop + bonus.drop);
+                    scoped_members.pop_back();
+                    if (!w_complete)
                         return;
                 }
-                return;
-            }
-            for (size_t m = first; m < engine.members().size(); ++m) {
-                bool legal = true;
-                if (engine.problem().constraints.distinct_characters)
-                    for (size_t selected : scoped_members)
-                        legal = legal && engine.members()[selected]->character !=
-                                             engine.members()[m]->character;
-                if (!legal)
-                    continue;
-                const auto &bonus = member_bonuses.at(engine.members()[m]->id);
-                scoped_members.push_back(m);
-                groups(m + 1, pt + bonus.pt, drop + bonus.drop);
-                scoped_members.pop_back();
-                if (!complete)
+            };
+            for (size_t root_m : root_members) {
+                if (expired()) {
+                    w_complete = false;
+                    return;
+                }
+                const auto &bonus = member_bonuses.at(engine.members()[root_m]->id);
+                scoped_members.clear();
+                scoped_members.push_back(root_m);
+                groups(root_m + 1, bonus.pt, bonus.drop);
+                if (!w_complete)
                     return;
             }
         };
-        groups(0, 0, 0);
+        const size_t total_members = engine.members().size();
+        const unsigned int hw = std::thread::hardware_concurrency();
+        const size_t num_workers = (total_members >= 12 && !expired())
+                                       ? std::min<size_t>(total_members,
+                                                          std::min<size_t>(8, std::max(1u, hw)))
+                                       : size_t{1};
+        if (num_workers <= 1) {
+            std::vector<size_t> all_roots(total_members);
+            for (size_t m = 0; m < total_members; ++m)
+                all_roots[m] = m;
+            WorkerResult res;
+            run_exact_worker(all_roots, res);
+            pool = std::move(res.w_pool);
+            complete = complete && res.w_complete;
+            stats.complete_formations += res.w_stats.complete_formations;
+            stats.index_evaluations += res.w_stats.index_evaluations;
+            stats.absolute_score_evaluations += res.w_stats.absolute_score_evaluations;
+            stats.dominated_before_evaluation += res.w_stats.dominated_before_evaluation;
+            stats.bound_nodes += res.w_stats.bound_nodes;
+            stats.reward_pruned_branches += res.w_stats.reward_pruned_branches;
+            stats.infeasible_branches += res.w_stats.infeasible_branches;
+            stats.cached_snapshot_nodes += res.w_stats.cached_snapshot_nodes;
+            stats.member_groups += res.w_stats.member_groups;
+            stats.bounded_member_groups += res.w_stats.bounded_member_groups;
+            stats.pruned_member_prefixes += res.w_stats.pruned_member_prefixes;
+            stats.coupled_bound_nodes += res.w_stats.coupled_bound_nodes;
+            stats.coupled_pruned_branches += res.w_stats.coupled_pruned_branches;
+            stats.cp_distribution_pruned_candidates +=
+                res.w_stats.cp_distribution_pruned_candidates;
+            stats.cp_distribution_pruned_branches += res.w_stats.cp_distribution_pruned_branches;
+        } else {
+            engine.base_power_matrix();
+            engine.durations();
+            engine.boosts();
+            engine.gains();
+            engine.member_perfect_only();
+            for (const Member *ldr : leaders)
+                engine.power_matrix(static_cast<size_t>(engine.member_pos(ldr->id)));
+            std::vector<WorkerResult> worker_results(num_workers);
+            std::atomic<size_t> next_root(0);
+            std::exception_ptr worker_exception;
+            std::mutex exception_mtx;
+            auto worker_fn = [&](size_t w) {
+                try {
+                    WorkerResult &res = worker_results[w];
+                    res.w_pool = initial_pool;
+                    res.w_stats.score_bound_enabled = fixed_score_bound_enabled;
+                    res.w_stats.score_ceiling = fixed_score_ceiling;
+                    while (true) {
+                        const size_t root_m = next_root.fetch_add(1, std::memory_order_relaxed);
+                        if (root_m >= total_members)
+                            break;
+                        WorkerResult single;
+                        run_exact_worker({root_m}, single);
+                        // Merge this root's frontier into worker's pool so subsequent roots tighten.
+                        for (auto &c : single.w_pool) {
+                            auto covers = [&](const Candidate &lhs, const Candidate &rhs) {
+                                return dominates(lhs.yield, rhs.yield) &&
+                                       (!finite_random_cp || cp_dominates(lhs, rhs));
+                            };
+                            bool dom = false;
+                            for (const auto &other : res.w_pool)
+                                if (covers(other, c)) {
+                                    dom = true;
+                                    break;
+                                }
+                            if (dom)
+                                continue;
+                            res.w_pool.erase(std::remove_if(res.w_pool.begin(), res.w_pool.end(),
+                                                            [&](const Candidate &o) {
+                                                                return covers(c, o);
+                                                            }),
+                                             res.w_pool.end());
+                            auto eq = std::find_if(res.w_pool.begin(), res.w_pool.end(),
+                                                   [&](const Candidate &o) {
+                                                       return (!finite_random_cp ||
+                                                               o.cp_distribution ==
+                                                                   c.cp_distribution) &&
+                                                              o.yield.cp == c.yield.cp &&
+                                                              o.yield.pt == c.yield.pt &&
+                                                              o.yield.shop == c.yield.shop;
+                                                   });
+                            if (eq == res.w_pool.end())
+                                res.w_pool.push_back(std::move(c));
+                            else if (c.score.index > eq->score.index)
+                                *eq = std::move(c);
+                        }
+                        res.w_complete = res.w_complete && single.w_complete;
+                        res.w_stats.complete_formations += single.w_stats.complete_formations;
+                        res.w_stats.index_evaluations += single.w_stats.index_evaluations;
+                        res.w_stats.absolute_score_evaluations +=
+                            single.w_stats.absolute_score_evaluations;
+                        res.w_stats.dominated_before_evaluation +=
+                            single.w_stats.dominated_before_evaluation;
+                        res.w_stats.bound_nodes += single.w_stats.bound_nodes;
+                        res.w_stats.reward_pruned_branches += single.w_stats.reward_pruned_branches;
+                        res.w_stats.infeasible_branches += single.w_stats.infeasible_branches;
+                        res.w_stats.cached_snapshot_nodes += single.w_stats.cached_snapshot_nodes;
+                        res.w_stats.member_groups += single.w_stats.member_groups;
+                        res.w_stats.bounded_member_groups += single.w_stats.bounded_member_groups;
+                        res.w_stats.pruned_member_prefixes += single.w_stats.pruned_member_prefixes;
+                        res.w_stats.coupled_bound_nodes += single.w_stats.coupled_bound_nodes;
+                        res.w_stats.coupled_pruned_branches +=
+                            single.w_stats.coupled_pruned_branches;
+                        res.w_stats.cp_distribution_pruned_candidates +=
+                            single.w_stats.cp_distribution_pruned_candidates;
+                        res.w_stats.cp_distribution_pruned_branches +=
+                            single.w_stats.cp_distribution_pruned_branches;
+                        if (!res.w_complete)
+                            break;
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(exception_mtx);
+                    if (!worker_exception)
+                        worker_exception = std::current_exception();
+                }
+            };
+            std::vector<std::thread> threads;
+            threads.reserve(num_workers - 1);
+            for (size_t w = 1; w < num_workers; ++w)
+                threads.emplace_back(worker_fn, w);
+            worker_fn(0);
+            for (auto &t : threads)
+                t.join();
+            if (worker_exception)
+                std::rethrow_exception(worker_exception);
+            std::vector<Candidate> all_candidates = initial_pool;
+            for (auto &res : worker_results) {
+                complete = complete && res.w_complete;
+                stats.complete_formations += res.w_stats.complete_formations;
+                stats.index_evaluations += res.w_stats.index_evaluations;
+                stats.absolute_score_evaluations += res.w_stats.absolute_score_evaluations;
+                stats.dominated_before_evaluation += res.w_stats.dominated_before_evaluation;
+                stats.bound_nodes += res.w_stats.bound_nodes;
+                stats.reward_pruned_branches += res.w_stats.reward_pruned_branches;
+                stats.infeasible_branches += res.w_stats.infeasible_branches;
+                stats.cached_snapshot_nodes += res.w_stats.cached_snapshot_nodes;
+                stats.member_groups += res.w_stats.member_groups;
+                stats.bounded_member_groups += res.w_stats.bounded_member_groups;
+                stats.pruned_member_prefixes += res.w_stats.pruned_member_prefixes;
+                stats.coupled_bound_nodes += res.w_stats.coupled_bound_nodes;
+                stats.coupled_pruned_branches += res.w_stats.coupled_pruned_branches;
+                stats.cp_distribution_pruned_candidates +=
+                    res.w_stats.cp_distribution_pruned_candidates;
+                stats.cp_distribution_pruned_branches +=
+                    res.w_stats.cp_distribution_pruned_branches;
+                for (auto &c : res.w_pool)
+                    all_candidates.push_back(std::move(c));
+            }
+            // Deterministic merge order independent of thread scheduling.
+            std::stable_sort(all_candidates.begin(), all_candidates.end(),
+                             [&](const Candidate &lhs, const Candidate &rhs) {
+                                 if (lhs.yield.pt != rhs.yield.pt)
+                                     return lhs.yield.pt > rhs.yield.pt;
+                                 if (lhs.yield.shop != rhs.yield.shop)
+                                     return lhs.yield.shop > rhs.yield.shop;
+                                 if (lhs.yield.cp != rhs.yield.cp)
+                                     return lhs.yield.cp > rhs.yield.cp;
+                                 if (lhs.score.index != rhs.score.index)
+                                     return lhs.score.index > rhs.score.index;
+                                 return formation_key(lhs.formation) < formation_key(rhs.formation);
+                             });
+            pool.clear();
+            auto covers = [&](const Candidate &lhs, const Candidate &rhs) {
+                return dominates(lhs.yield, rhs.yield) &&
+                       (!finite_random_cp || cp_dominates(lhs, rhs));
+            };
+            for (auto &c : all_candidates) {
+                bool dom = false;
+                for (const auto &other : pool)
+                    if (covers(other, c)) {
+                        dom = true;
+                        break;
+                    }
+                if (dom)
+                    continue;
+                pool.erase(std::remove_if(pool.begin(), pool.end(),
+                                          [&](const Candidate &o) { return covers(c, o); }),
+                           pool.end());
+                auto eq = std::find_if(pool.begin(), pool.end(), [&](const Candidate &o) {
+                    return (!finite_random_cp || o.cp_distribution == c.cp_distribution) &&
+                           o.yield.cp == c.yield.cp && o.yield.pt == c.yield.pt &&
+                           o.yield.shop == c.yield.shop;
+                });
+                if (eq == pool.end())
+                    pool.push_back(std::move(c));
+                else if (c.score.index > eq->score.index)
+                    *eq = std::move(c);
+            }
+        }
         finalize();
         return pool;
     }
@@ -1551,7 +2023,10 @@ std::vector<Candidate> search(const Engine &engine, const RankOptions &options,
         };
         const int width = !std::isfinite(leader_seconds)
                               ? options.beam_width
-                              : std::min(options.beam_width, leader_seconds < 0.1 ? 1 : 8);
+                              : (leader_seconds < 0.05  ? 1
+                                 : leader_seconds < 0.2 ? std::min(options.beam_width, 8)
+                                 : leader_seconds < 1.0 ? std::min(options.beam_width, 32)
+                                                        : options.beam_width);
         std::vector<State> beam;
         State anchor;
         anchor.f.leader = leader->id;

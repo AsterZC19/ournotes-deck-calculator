@@ -91,6 +91,7 @@ struct Shared {
     bool distinct_snapshots = true;
     bool score_objective = false;
     bool average_objective = false;
+    bool use_linear_heuristic = false;
     std::vector<SelectionSet> excluded_member_sets;
     std::vector<float> score_live_bound;
     mutable int64_t score_evaluations = 0;
@@ -100,6 +101,14 @@ struct Shared {
     double score_base_coefficient = 0;
     double score_linear_max_power = 0;
     std::vector<std::vector<double>> score_gain_coefficients;
+    double heur_base() const {
+        return use_linear_heuristic && linear_score_bound_enabled ? score_base_coefficient : 1.0;
+    }
+    double heur_gain(int pair, int trigger) const {
+        return use_linear_heuristic && linear_score_bound_enabled
+                   ? score_gain_coefficients[pair][trigger]
+                   : gains[pair][trigger];
+    }
     double bound_gain(int pair, int trigger) const {
         return score_objective && linear_score_bound_enabled
                    ? score_gain_coefficients[pair][trigger]
@@ -196,7 +205,7 @@ double assign_triggers(const Shared &shared, const std::vector<int> &pairs,
             if (mask & (1 << k))
                 continue;
             const int next = mask | (1 << k);
-            const double value = dp[mask] + shared.gains[pairs[row]][k];
+            const double value = dp[mask] + shared.heur_gain(pairs[row], k);
             if (value > dp[next]) {
                 dp[next] = value;
                 chosen[next] = k;
@@ -352,7 +361,7 @@ Solution make_solution(const Game &game, const std::vector<int> &pairs, bool wit
                  shared.gains[static_cast<size_t>(pair)][static_cast<size_t>(triggers[i])]});
     }
     solution.member_set = member_set_of(shared, solution.picks);
-    solution.index = static_cast<double>(power_sum) * (1.0 + gain);
+    solution.index = static_cast<double>(power_sum) * (shared.heur_base() + gain);
     solution.found = true;
     if (with_evaluation) {
         solution.evaluation = evaluate_picks(game, solution.picks);
@@ -480,6 +489,10 @@ struct ClassSearch {
             return hash;
         }
     };
+    std::vector<int> required_member_indices_;
+    std::vector<int64_t> snap_max_buf_;
+    int bits_per_class_ = 0;
+    std::unordered_set<uint64_t> handled_classes_fast_;
     std::unordered_set<std::array<int, kMaxTeam>, ClassKeyHash> handled_classes_;
     int64_t matching_cache_hits = 0, composition_bound_pruned = 0, order_bound_pruned = 0;
     int64_t score_evaluations = 0;
@@ -503,16 +516,33 @@ struct ClassSearch {
         bound.gains = s.score_gain_coefficients;
         classes.resize(s.member_count);
         class_of.assign(s.member_count, std::vector<int>(s.snap_count));
+        const auto &chart_times = s.engine->chart().times;
+        const auto &skill_times = s.engine->problem().chart.skill_times_ms;
+        size_t max_classes = 0;
         for (int m = 0; m < s.member_count; ++m) {
-            std::map<int64_t, int> ids;
+            std::map<std::array<int, kMaxTeam>, int> ids;
             for (int snap = 0; snap < s.snap_count; ++snap) {
-                auto [it, added] =
-                    ids.try_emplace(s.engine->duration_ms(m, snap), classes[m].size());
+                const int64_t dur = s.engine->duration_ms(m, snap);
+                std::array<int, kMaxTeam> sig{};
+                for (int k = 0; k < s.team_size; ++k) {
+                    const int64_t end_ms = skill_times[static_cast<size_t>(k)] + dur;
+                    sig[static_cast<size_t>(k)] = static_cast<int>(
+                        std::lower_bound(chart_times.begin(), chart_times.end(), end_ms) -
+                        chart_times.begin());
+                }
+                auto [it, added] = ids.try_emplace(sig, static_cast<int>(classes[m].size()));
                 if (added)
                     classes[m].push_back({m * s.snap_count + snap});
                 class_of[m][snap] = it->second;
             }
+            max_classes = std::max(max_classes, classes[m].size());
         }
+        int bits = 1;
+        size_t limit = std::max<size_t>(1, max_classes);
+        while ((size_t{1} << bits) < limit)
+            ++bits;
+        bits_per_class_ = (bits * s.team_size <= 64) ? bits : 0;
+        snap_max_buf_.assign(static_cast<size_t>(s.snap_count), 0);
         member_pos_gain.assign(s.member_count, std::vector<double>(s.team_size, 0.0));
         for (int m = 0; m < s.member_count; ++m) {
             for (int k = 0; k < s.team_size; ++k) {
@@ -819,17 +849,34 @@ struct ClassSearch {
             return;
         }
 
+        uint64_t fast_key = 0;
         std::array<int, kMaxTeam> class_key{};
-        std::copy(selected_classes.begin(), selected_classes.end(), class_key.begin());
-        if (handled_classes_.count(class_key)) {
-            ++matching_cache_hits;
-            return;
+        if (bits_per_class_ > 0) {
+            for (int row = 0; row < n; ++row)
+                fast_key = (fast_key << bits_per_class_) |
+                           static_cast<uint64_t>(selected_classes[static_cast<size_t>(row)]);
+            if (handled_classes_fast_.count(fast_key)) {
+                ++matching_cache_hits;
+                return;
+            }
+        } else {
+            std::copy(selected_classes.begin(), selected_classes.end(), class_key.begin());
+            if (handled_classes_.count(class_key)) {
+                ++matching_cache_hits;
+                return;
+            }
         }
+        auto mark_handled = [&]() {
+            if (bits_per_class_ > 0)
+                handled_classes_fast_.insert(fast_key);
+            else
+                handled_classes_.insert(class_key);
+        };
 
         const auto pairs = match();
         if (pairs.empty()) {
             if (!timed_out)
-                handled_classes_.insert(class_key);
+                mark_handled();
             return;
         }
 
@@ -850,7 +897,7 @@ struct ClassSearch {
 
         if (cap(matched_power, max_all_orders_gain) <= current_set_cutoff()) {
             ++pruned;
-            handled_classes_.insert(class_key);
+            mark_handled();
             return;
         }
 
@@ -868,7 +915,7 @@ struct ClassSearch {
         }
 
         if (!timed_out)
-            handled_classes_.insert(class_key);
+            mark_handled();
 
         if (!evaluation || *evaluation->ranking_score <= current_set_cutoff())
             return;
@@ -883,6 +930,7 @@ struct ClassSearch {
 
     void orders_search() {
         const int n = shared.team_size;
+        handled_classes_fast_.clear();
         handled_classes_.clear();
 
         sorted_orders_.clear();
@@ -1052,6 +1100,27 @@ struct ClassSearch {
             rem_power_[row] = rem_power_[row + 1] +
                               *std::max_element(class_power[row].begin(), class_power[row].end());
         }
+        int64_t exact_power_ub = rem_power_[0];
+        if (shared.distinct_snapshots && shared.snap_count >= n) {
+            std::fill(snap_max_buf_.begin(), snap_max_buf_.end(),
+                      std::numeric_limits<int64_t>::min());
+            for (int row = 0; row < n; ++row)
+                for (int s = 0; s < shared.snap_count; ++s)
+                    if (exact_power[row][s] > snap_max_buf_[static_cast<size_t>(s)])
+                        snap_max_buf_[static_cast<size_t>(s)] = exact_power[row][s];
+            std::partial_sort(snap_max_buf_.begin(), snap_max_buf_.begin() + n,
+                              snap_max_buf_.end(), std::greater<int64_t>());
+            int64_t snap_ub = 0;
+            for (int i = 0; i < n; ++i)
+                snap_ub += snap_max_buf_[static_cast<size_t>(i)];
+            exact_power_ub = std::min(exact_power_ub, snap_ub);
+        }
+        if ((has_team_conditions || shared.distinct_snapshots) &&
+            cap(static_cast<double>(exact_power_ub), max_assigned_gain) <= current_set_cutoff()) {
+            ++pruned;
+            ++composition_bound_pruned;
+            return;
+        }
 
         if (shared.average_objective) {
             for (int row = 0; row < n; ++row) {
@@ -1107,11 +1176,30 @@ struct ClassSearch {
             for (int k = 0; k < shared.team_size; ++k)
                 cand_pos_max[k] = std::max(cand_pos_max[k], member_pos_gain[m][k]);
         }
-        if (std::count_if(powers.begin(), powers.end(), [](double p) { return p >= 0; }) <
-            remaining)
+        int valid_groups = 0;
+        for (size_t g_idx = 0; g_idx < powers.size(); ++g_idx)
+            if (powers[g_idx] >= 0)
+                ++valid_groups;
+        if (valid_groups < remaining)
             return;
-        std::sort(powers.begin(), powers.end(), std::greater<double>());
-        std::sort(gains.begin(), gains.end(), std::greater<double>());
+        if (!required_member_indices_.empty()) {
+            int missing_req = 0;
+            for (int req_pos : required_member_indices_) {
+                if (req_pos < begin) {
+                    const int req_m = candidates[static_cast<size_t>(req_pos)];
+                    if (std::find(members.begin(), members.end(), req_m) == members.end())
+                        return;
+                } else {
+                    ++missing_req;
+                }
+            }
+            if (missing_req > remaining)
+                return;
+        }
+        std::partial_sort(powers.begin(), powers.begin() + remaining, powers.end(),
+                          std::greater<double>());
+        std::partial_sort(gains.begin(), gains.begin() + remaining, gains.end(),
+                          std::greater<double>());
         double p = power, g = gain;
         for (int i = 0; i < remaining; ++i) {
             p += powers[i];
@@ -1198,7 +1286,7 @@ std::vector<BeamState> beam(const Game &game, int beam_width) {
         for (int k = 0; k < team_size; ++k) {
             if (!shared.kept(pair, k))
                 continue;
-            const double value = shared.gains[static_cast<size_t>(pair)][static_cast<size_t>(k)];
+            const double value = shared.heur_gain(pair, k);
             if (value > best_gain) {
                 best_gain = value;
                 best_trigger = k;
@@ -1281,7 +1369,7 @@ std::vector<BeamState> beam(const Game &game, int beam_width) {
                               partial_leader_sum(state.member_set.with(member_index))
                         : state.power + base_slot;
                 const double score =
-                    static_cast<double>(team_power) * (1.0 + state.gain + best_gain);
+                    static_cast<double>(team_power) * (shared.heur_base() + state.gain + best_gain);
                 children.push_back(
                     Child{score, index, pair, best_trigger, base_slot, base_slot, team_power, best_gain});
             }
@@ -1393,16 +1481,41 @@ void local_improve(const Game &game, int rounds, Solution &solution) {
                     continue;
                 std::vector<int> triggers;
                 const double gain = assign_triggers(shared, pairs, triggers);
+                const bool exact_team_power =
+                    shared.use_linear_heuristic &&
+                    shared.engine->rules().formation_leader_conditions();
+                std::vector<const Member *> team;
+                if (exact_team_power) {
+                    team.reserve(pairs.size());
+                    for (int p : pairs)
+                        team.push_back(shared.members[static_cast<size_t>(
+                            shared.pairs[static_cast<size_t>(p)].member)]);
+                }
                 double power = 0.0;
-                for (int item_pair : pairs)
-                    power += static_cast<double>(game.slot_power(item_pair));
-                if (power * (1.0 + gain) <= solution.index * (1.0 + 1e-12))
+                for (int item_pair : pairs) {
+                    if (exact_team_power) {
+                        const Pair &it = shared.pairs[static_cast<size_t>(item_pair)];
+                        power += static_cast<double>(shared.engine->slot_power(
+                            static_cast<size_t>(game.leader_member), static_cast<size_t>(it.member),
+                            static_cast<size_t>(it.snap), &team));
+                    } else {
+                        power += static_cast<double>(game.slot_power(item_pair));
+                    }
+                }
+                const double h_score = power * (shared.heur_base() + gain);
+                if (h_score <= solution.index * (1.0 + 1e-12))
                     continue;
                 std::vector<Pick> picks;
                 for (size_t i = 0; i < pairs.size(); ++i) {
                     picks.push_back(Pick{pairs[i], triggers[i], game.slot_power(pairs[i]),
-                                         shared.gains[static_cast<size_t>(pairs[i])]
-                                                     [static_cast<size_t>(triggers[i])]});
+                                         shared.heur_gain(pairs[i], triggers[i])});
+                }
+                if (shared.use_linear_heuristic) {
+                    solution.picks = std::move(picks);
+                    solution.index = h_score;
+                    solution.member_set = member_set_of(shared, solution.picks);
+                    improved = true;
+                    break;
                 }
                 const Evaluation evaluation = evaluate_picks(game, picks);
                 if (evaluation.index > solution.index * (1.0 + 1e-12)) {
@@ -1495,6 +1608,13 @@ Solution anneal(const Game &game, const Solution &seed, const RankOptions &optio
                 std::mt19937_64 &rng, AnnealStats &stats) {
     const auto &shared = *game.shared;
     Solution best = seed;
+    if (shared.use_linear_heuristic && seed.found) {
+        std::vector<int> seed_pairs;
+        seed_pairs.reserve(seed.picks.size());
+        for (const auto &pick : seed.picks)
+            seed_pairs.push_back(pick.pair);
+        best = make_solution(game, seed_pairs, false);
+    }
     auto unit = [&] { return static_cast<double>(rng() >> 11) * (1.0 / 9007199254740992.0); };
     for (int restart = 0; restart < options.restarts && wall_s() < shared.deadline; ++restart) {
         ++stats.restarts;
@@ -1823,6 +1943,33 @@ struct Bnb {
     std::vector<std::array<double, kMaxTeam>> joint;
     Solution neighborhood_seed;
     NeighborhoodStats *neighborhood_stats = nullptr;
+    std::vector<std::vector<double>> group_power_buf, group_gain_buf;
+    std::vector<std::vector<double>> snapshot_power_buf, snapshot_gain_buf;
+    std::vector<std::vector<char>> allowed_members_buf, group_available_buf, snapshot_available_buf;
+    std::vector<std::vector<std::array<double, kMaxTeam>>> joint_groups_buf, joint_snapshots_buf;
+
+    void init_buffers(const Shared &shared) {
+        const int levels = shared.team_size + 1;
+        const int group_count =
+            shared.distinct_characters ? shared.character_count : shared.member_count;
+        group_power_buf.assign(levels, std::vector<double>(group_count, 0.0));
+        group_gain_buf.assign(levels, std::vector<double>(group_count, 0.0));
+        allowed_members_buf.assign(levels, std::vector<char>(shared.member_count, 0));
+        group_available_buf.assign(levels, std::vector<char>(group_count, 0));
+        snapshot_power_buf.assign(levels, std::vector<double>(shared.snap_count, 0.0));
+        snapshot_gain_buf.assign(levels, std::vector<double>(shared.snap_count, 0.0));
+        snapshot_available_buf.assign(levels, std::vector<char>(shared.snap_count, 0));
+        if (lambda > 0) {
+            joint_groups_buf.assign(
+                levels,
+                std::vector<std::array<double, kMaxTeam>>(group_count,
+                                                          std::array<double, kMaxTeam>{}));
+            joint_snapshots_buf.assign(
+                levels,
+                std::vector<std::array<double, kMaxTeam>>(shared.snap_count,
+                                                          std::array<double, kMaxTeam>{}));
+        }
+    }
 };
 
 double relaxed_joint(const Bnb &ctx, const std::vector<int> &trial,
@@ -1940,8 +2087,12 @@ void bnb_dfs(Bnb &ctx, int level, int min_pair, const SelectionSet &member_set,
         shared.distinct_characters ? shared.character_count : shared.member_count;
     if (group_count < remaining)
         return;
-    std::vector<double> group_power(group_count), group_gain(group_count);
-    std::vector<char> allowed_members(shared.member_count);
+    auto &group_power = ctx.group_power_buf[level];
+    auto &group_gain = ctx.group_gain_buf[level];
+    auto &allowed_members = ctx.allowed_members_buf[level];
+    std::fill(group_power.begin(), group_power.end(), 0.0);
+    std::fill(group_gain.begin(), group_gain.end(), 0.0);
+    std::fill(allowed_members.begin(), allowed_members.end(), char{0});
     for (int m = min_pair + 1; m < shared.member_count; ++m) {
         if (member_set.contains(m))
             continue;
@@ -1953,8 +2104,10 @@ void bnb_dfs(Bnb &ctx, int level, int min_pair, const SelectionSet &member_set,
         group_power[group] = std::max(group_power[group], ctx.game->member_max_power[m]);
         group_gain[group] = std::max(group_gain[group], ctx.game->member_max_gain[m]);
     }
-    std::sort(group_power.begin(), group_power.end(), std::greater<double>());
-    std::sort(group_gain.begin(), group_gain.end(), std::greater<double>());
+    std::partial_sort(group_power.begin(), group_power.begin() + remaining, group_power.end(),
+                      std::greater<double>());
+    std::partial_sort(group_gain.begin(), group_gain.begin() + remaining, group_gain.end(),
+                      std::greater<double>());
     auto add_up = [](double a, double b) {
         return std::nextafter(a + b, std::numeric_limits<double>::infinity());
     };
@@ -1972,13 +2125,23 @@ void bnb_dfs(Bnb &ctx, int level, int min_pair, const SelectionSet &member_set,
         ++ctx.cheap_bound_pruned;
         return;
     }
-    std::fill(group_power.begin(), group_power.end(), 0);
-    std::fill(group_gain.begin(), group_gain.end(), 0);
+    std::fill(group_power.begin(), group_power.end(), 0.0);
+    std::fill(group_gain.begin(), group_gain.end(), 0.0);
     std::array<double, kMaxTeam> trigger_max{};
-    std::vector<double> snapshot_power(shared.snap_count), snapshot_gain(shared.snap_count);
-    std::vector<std::array<double, kMaxTeam>> joint_groups(ctx.lambda > 0 ? group_count : 0),
-        joint_snapshots(ctx.lambda > 0 ? shared.snap_count : 0);
-    std::vector<char> group_available(group_count), snapshot_available(shared.snap_count);
+    auto &snapshot_power = ctx.snapshot_power_buf[level];
+    auto &snapshot_gain = ctx.snapshot_gain_buf[level];
+    auto &group_available = ctx.group_available_buf[level];
+    auto &snapshot_available = ctx.snapshot_available_buf[level];
+    std::fill(snapshot_power.begin(), snapshot_power.end(), 0.0);
+    std::fill(snapshot_gain.begin(), snapshot_gain.end(), 0.0);
+    std::fill(group_available.begin(), group_available.end(), char{0});
+    std::fill(snapshot_available.begin(), snapshot_available.end(), char{0});
+    if (ctx.lambda > 0) {
+        for (auto &row : ctx.joint_groups_buf[level])
+            row.fill(0.0);
+        for (auto &row : ctx.joint_snapshots_buf[level])
+            row.fill(0.0);
+    }
     for (int p : trial)
         for (int k = 0; k < team_size; ++k)
             trigger_max[k] = std::max(trigger_max[k], shared.bound_gain(p, k));
@@ -2004,16 +2167,19 @@ void bnb_dfs(Bnb &ctx, int level, int min_pair, const SelectionSet &member_set,
         for (int k = 0; k < team_size; ++k) {
             trigger_max[k] = std::max(trigger_max[k], shared.bound_gain(pair, k));
             if (ctx.lambda > 0) {
-                joint_groups[key][k] = std::max(joint_groups[key][k], ctx.joint[pair][k]);
-                joint_snapshots[item.snap][k] =
-                    std::max(joint_snapshots[item.snap][k], ctx.joint[pair][k]);
+                ctx.joint_groups_buf[level][key][k] =
+                    std::max(ctx.joint_groups_buf[level][key][k], ctx.joint[pair][k]);
+                ctx.joint_snapshots_buf[level][item.snap][k] =
+                    std::max(ctx.joint_snapshots_buf[level][item.snap][k], ctx.joint[pair][k]);
             }
         }
     }
     if (std::count(group_available.begin(), group_available.end(), char{1}) < remaining)
         return;
-    std::sort(group_power.begin(), group_power.end(), std::greater<double>());
-    std::sort(group_gain.begin(), group_gain.end(), std::greater<double>());
+    std::partial_sort(group_power.begin(), group_power.begin() + remaining, group_power.end(),
+                      std::greater<double>());
+    std::partial_sort(group_gain.begin(), group_gain.begin() + remaining, group_gain.end(),
+                      std::greater<double>());
     double power_bound = power, gain_bound = 0, trigger_bound = 0;
     for (int p : trial)
         gain_bound = add_up(gain_bound, shared.max_gain(p));
@@ -2024,9 +2190,11 @@ void bnb_dfs(Bnb &ctx, int level, int min_pair, const SelectionSet &member_set,
     for (int k = 0; k < team_size; ++k)
         trigger_bound = add_up(trigger_bound, trigger_max[k]);
     gain_bound = std::min(gain_bound, trigger_bound);
-    if (shared.distinct_snapshots) {
-        std::sort(snapshot_power.begin(), snapshot_power.end(), std::greater<double>());
-        std::sort(snapshot_gain.begin(), snapshot_gain.end(), std::greater<double>());
+    if (shared.distinct_snapshots && remaining <= shared.snap_count) {
+        std::partial_sort(snapshot_power.begin(), snapshot_power.begin() + remaining,
+                          snapshot_power.end(), std::greater<double>());
+        std::partial_sort(snapshot_gain.begin(), snapshot_gain.begin() + remaining,
+                          snapshot_gain.end(), std::greater<double>());
         double sp = power, sg = 0;
         for (int p : trial)
             sg = add_up(sg, shared.max_gain(p));
@@ -2043,10 +2211,12 @@ void bnb_dfs(Bnb &ctx, int level, int min_pair, const SelectionSet &member_set,
             return;
         if (ctx.lambda > 0 && power_bound * (1 + 4 * std::numeric_limits<float>::epsilon()) <
                                   shared.score_linear_max_power) {
-            if (relaxed_joint(ctx, trial, joint_groups, group_available, power) <= ctx.best)
+            if (relaxed_joint(ctx, trial, ctx.joint_groups_buf[level], group_available, power) <=
+                ctx.best)
                 return;
             if (shared.distinct_snapshots &&
-                relaxed_joint(ctx, trial, joint_snapshots, snapshot_available, power) <= ctx.best)
+                relaxed_joint(ctx, trial, ctx.joint_snapshots_buf[level], snapshot_available,
+                              power) <= ctx.best)
                 return;
         }
         if (shared.engine->theoretical_upper_bound(power_bound, shared.score_live_bound) <=
@@ -2348,6 +2518,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
 
     std::vector<Solution> verified_seed_solutions;
     int64_t supplied_seeds = 0, accepted_seeds = 0, excluded_seeds = 0;
+    shared.use_linear_heuristic = false;
     shared.score_objective = theoretical;
     for (const auto &formation : options.initial_formations) {
         ++supplied_seeds;
@@ -2385,6 +2556,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
     const bool bypass_heuristics = seeded_exact || class_search_enabled;
 
     shared.score_objective = false;
+    shared.use_linear_heuristic = theoretical && shared.linear_score_bound_enabled;
     if (!bypass_heuristics) {
 
         for (auto &entry : pool)
@@ -2484,6 +2656,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
         }
     }
     if (theoretical && !bypass_heuristics) {
+        shared.use_linear_heuristic = false;
 
         std::vector<Solution> shortlist;
         for (auto &entry : pool)
@@ -2516,6 +2689,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
         if (leader == best_by_leader.end() || leader->second.index < seed.index)
             best_by_leader[seed.evaluation.leader] = seed;
     }
+    shared.use_linear_heuristic = false;
     shared.score_objective = theoretical;
 
     if (theoretical && !bypass_heuristics && !exact_mode) {
@@ -2573,6 +2747,16 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
                                p * s.game.member_max_gain[b];
                 });
                 const int lm = s.game.leader_member;
+                s.required_member_indices_.clear();
+                for (int64_t req_id : shared.required_members) {
+                    const int req_m = shared.engine->member_pos(req_id);
+                    for (size_t ci = 0; ci < s.candidates.size(); ++ci) {
+                        if (s.candidates[ci] == req_m) {
+                            s.required_member_indices_.push_back(static_cast<int>(ci));
+                            break;
+                        }
+                    }
+                }
                 s.members = {lm};
                 std::array<double, kMaxTeam> selected_pos_max{};
                 for (int k = 0; k < shared.team_size; ++k)
@@ -2583,7 +2767,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
                 return !s.timed_out;
             };
 
-            if (!leader_ids.empty()) {
+            if (leader_ids.size() == 1) {
                 if (wall_s() > deadline || !run_leader(search, leader_ids[0])) {
                     certified = false;
                 } else {
@@ -2592,28 +2776,12 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
                         options.progress("proven leader " + std::to_string(leader_ids[0]) +
                                          " member nodes " + std::to_string(search.nodes));
                 }
-            }
-
-            if (certified && leader_ids.size() > 1) {
-                std::vector<int64_t> rem_leaders;
-                for (size_t i = 1; i < leader_ids.size(); ++i) {
-                    const int64_t lid = leader_ids[i];
-                    const double leader_score_cap =
-                        search.cap(leader_potential.at(lid), max_leader_gain);
-                    if (leader_score_cap <= search.cutoff()) {
-                        ++leaders_proven;
-                        if (options.progress)
-                            options.progress("proven leader " + std::to_string(lid) +
-                                             " member nodes " + std::to_string(search.nodes));
-                    } else {
-                        rem_leaders.push_back(lid);
-                    }
-                }
+            } else if (leader_ids.size() > 1) {
                 const unsigned int hw = std::thread::hardware_concurrency();
                 const size_t num_workers =
-                    std::min<size_t>(rem_leaders.size(), std::min<size_t>(8, std::max(1u, hw)));
+                    std::min<size_t>(leader_ids.size(), std::min<size_t>(8, std::max(1u, hw)));
                 if (num_workers <= 1) {
-                    for (int64_t lid : rem_leaders) {
+                    for (int64_t lid : leader_ids) {
                         if (wall_s() > deadline || !run_leader(search, lid)) {
                             certified = false;
                             break;
@@ -2629,7 +2797,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
                     engine.boosts();
                     engine.gains();
                     engine.member_perfect_only();
-                    for (int64_t lid : rem_leaders) {
+                    for (int64_t lid : leader_ids) {
                         engine.power_matrix(static_cast<size_t>(engine.member_pos(lid)));
                     }
                     std::mutex pool_mtx;
@@ -2652,7 +2820,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
                             ClassSearch &ws = *workers[w];
                             while (true) {
                                 const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                                if (idx >= rem_leaders.size())
+                                if (idx >= leader_ids.size())
                                     break;
                                 if (wall_s() > deadline) {
                                     ws.timed_out = true;
@@ -2662,7 +2830,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
                                     std::lock_guard<std::mutex> lock(pool_mtx);
                                     ws.pool = search.pool;
                                 }
-                                const int64_t lid = rem_leaders[idx];
+                                const int64_t lid = leader_ids[idx];
                                 if (!run_leader(ws, lid)) {
                                     break;
                                 }
@@ -2745,6 +2913,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
                                 static_cast<double>(game.slot_power(pair)) +
                                 ctx.lambda * shared.score_gain_coefficients[pair][k];
                 }
+                ctx.init_buffers(shared);
                 std::vector<int> trial;
                 int roots = 0;
                 for (int pair : game.by_potential) {

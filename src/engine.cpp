@@ -2514,6 +2514,8 @@ bool Engine::for_each_score_order(const Formation &formation,
 
 namespace {
 
+constexpr int kMaxTeam = 5;
+
 struct FastScoreParams {
     std::vector<float> before_live;
     float converted = 1.0f;
@@ -2538,8 +2540,8 @@ inline int64_t score_note_native(const FastScoreParams &params, size_t i, float 
     return static_cast<int64_t>(std::floor(value));
 }
 
-FastScoreParams make_fast_score_params(const Problem &problem, const ChartData &chart,
-                                       int64_t power) {
+void fill_fast_score_params(const Problem &problem, const ChartData &chart, int64_t power,
+                            FastScoreParams &params) {
     const auto &settings = problem.settings;
     float difficulty = static_cast<float>(problem.chart.level - settings.score.level_base);
     difficulty *= static_cast<float>(*settings.score.level_alpha);
@@ -2547,19 +2549,18 @@ FastScoreParams make_fast_score_params(const Problem &problem, const ChartData &
     float note_base =
         static_cast<float>(settings.score.adjustment_factor) * static_cast<float>(power);
     note_base *= difficulty;
-    FastScoreParams params;
     params.converted = static_cast<float>(chart.converted_note_count);
     params.life = settings.life.initial > 0 ? 1.0f : static_cast<float>(settings.life.onus_factor);
     params.assist =
         settings.assist.enabled ? static_cast<float>(settings.assist.score_percent / 100.0) : 1.0f;
-    params.before_live.resize(chart.times.size());
-    for (size_t i = 0; i < params.before_live.size(); ++i) {
+    const size_t note_count = chart.times.size();
+    params.before_live.resize(note_count);
+    for (size_t i = 0; i < note_count; ++i) {
         float value = static_cast<float>(chart.note_weights[i]) * note_base;
         value *= chart.native_judgement_factors[i];
         value *= chart.native_combo_bonuses[i] + 1.0f;
         params.before_live[i] = value;
     }
-    return params;
 }
 
 int64_t score_order_native(const FastScoreParams &params, const ChartData &chart, int n,
@@ -2581,84 +2582,197 @@ int64_t score_order_native(const FastScoreParams &params, const ChartData &chart
     return total;
 }
 
-// When skill trigger windows are pairwise disjoint, each permutation's exact native
-// integer score decomposes into base_total + sum_k delta[slot_at_k][k].
+// Connected overlapping trigger group for partial-disjoint scoring:
+// isolated triggers (size == 1) use precomputed delta[slot * n + k];
+// overlapping groups only scan notes inside [lo, hi) over group triggers.
+struct OverlapComponent {
+    int count = 0;
+    std::array<int, kMaxTeam> triggers{};
+    size_t lo = 0;
+    size_t hi = 0;
+};
+
 struct WindowDeltaTable {
+    bool ready = false;
     bool disjoint = false;
     int n = 0;
+    int comp_count = 0;
     int64_t base_total = 0;
-    std::vector<int64_t> delta; // [slot_idx * n + trigger_k]
+    std::array<int64_t, kMaxTeam * kMaxTeam> delta{}; // [slot_idx * n + trigger_k]
+    std::array<OverlapComponent, kMaxTeam> comps{};
+    const std::vector<int64_t> *base_note = nullptr;
 
     int64_t at(int slot_idx, int trigger_k) const {
         return delta[static_cast<size_t>(slot_idx * n + trigger_k)];
     }
+
+    int64_t score_order(const FastScoreParams &params, const ChartData &chart,
+                        const int64_t *starts, const FastSlotInfo *slots,
+                        const int *slots_at_trigger) const {
+        int64_t total = base_total;
+        if (disjoint) {
+            for (int k = 0; k < n; ++k)
+                total += at(slots_at_trigger[k], k);
+            return total;
+        }
+        const bool check_perf = !chart.all_notes_perfect_or_just;
+        for (int c = 0; c < comp_count; ++c) {
+            const OverlapComponent &comp = comps[static_cast<size_t>(c)];
+            if (comp.count == 1) {
+                const int k = comp.triggers[0];
+                total += at(slots_at_trigger[k], k);
+                continue;
+            }
+            std::array<int64_t, kMaxTeam> c_starts{};
+            std::array<int64_t, kMaxTeam> c_ends{};
+            std::array<float, kMaxTeam> c_boosts{};
+            std::array<uint8_t, kMaxTeam> c_perf{};
+            for (int m = 0; m < comp.count; ++m) {
+                const int k = comp.triggers[static_cast<size_t>(m)];
+                const FastSlotInfo &slot = slots[slots_at_trigger[k]];
+                c_starts[static_cast<size_t>(m)] = starts[k];
+                c_ends[static_cast<size_t>(m)] = starts[k] + slot.duration_ms;
+                c_boosts[static_cast<size_t>(m)] = slot.live_boost;
+                c_perf[static_cast<size_t>(m)] = slot.perfect_only ? 1 : 0;
+            }
+            for (size_t j = comp.lo; j < comp.hi; ++j) {
+                float live = 0.0f;
+                const int64_t t = chart.times[j];
+                for (int m = 0; m < comp.count; ++m) {
+                    if (t >= c_starts[static_cast<size_t>(m)] &&
+                        t < c_ends[static_cast<size_t>(m)] &&
+                        (!check_perf || !c_perf[static_cast<size_t>(m)] ||
+                         chart.note_is_perfect[j]))
+                        live += c_boosts[static_cast<size_t>(m)];
+                }
+                if (live != 0.0f) {
+                    total += score_note_native(params, j, live) - (*base_note)[j];
+                }
+            }
+        }
+        return total;
+    }
 };
 
-WindowDeltaTable build_window_deltas(const FastScoreParams &params, const ChartData &chart,
-                                     const std::vector<int64_t> &starts,
-                                     const std::vector<FastSlotInfo> &slots) {
-    WindowDeltaTable table;
-    const int n = static_cast<int>(slots.size());
+struct FastScoreScratch {
+    FastScoreParams params;
+    std::vector<int64_t> base_note;
+};
+
+FastScoreScratch &fast_score_scratch() {
+    thread_local FastScoreScratch scratch;
+    return scratch;
+}
+
+void build_window_deltas(const FastScoreParams &params, const ChartData &chart, int n,
+                         const int64_t *starts, const FastSlotInfo *slots,
+                         std::vector<int64_t> &base_note_buf, WindowDeltaTable &table) {
+    table.ready = false;
+    table.disjoint = false;
     table.n = n;
-    if (n <= 0 || static_cast<int>(starts.size()) < n)
-        return table;
+    table.comp_count = 0;
+    if (n <= 0 || n > kMaxTeam)
+        return;
     int64_t max_dur = 0;
-    for (const auto &s : slots) {
-        if (s.duration_ms < 0)
-            return table;
-        max_dur = std::max(max_dur, s.duration_ms);
-    }
-    std::vector<int> ord(static_cast<size_t>(n));
-    std::iota(ord.begin(), ord.end(), 0);
-    std::sort(ord.begin(), ord.end(), [&](int a, int b) { return starts[a] < starts[b]; });
-    for (int i = 0; i + 1 < n; ++i) {
-        if (starts[ord[static_cast<size_t>(i)]] + max_dur >
-            starts[ord[static_cast<size_t>(i + 1)]]) {
-            return table;
-        }
+    for (int i = 0; i < n; ++i) {
+        if (slots[i].duration_ms < 0)
+            return;
+        max_dur = std::max(max_dur, slots[i].duration_ms);
     }
 
-    table.disjoint = true;
+    std::array<int, kMaxTeam> ord{};
+    for (int i = 0; i < n; ++i)
+        ord[static_cast<size_t>(i)] = i;
+    std::sort(ord.begin(), ord.begin() + n,
+              [&](int a, int b) { return starts[a] < starts[b]; });
+
     const size_t note_count = chart.times.size();
-    std::vector<int64_t> base_note(note_count);
+    base_note_buf.resize(note_count);
     int64_t base_total = 0;
-    for (size_t i = 0; i < note_count; ++i) {
-        const int64_t s = score_note_native(params, i, 0.0f);
-        base_note[i] = s;
+    for (size_t j = 0; j < note_count; ++j) {
+        const int64_t s = score_note_native(params, j, 0.0f);
+        base_note_buf[j] = s;
         base_total += s;
     }
     table.base_total = base_total;
-    table.delta.assign(static_cast<size_t>(n * n), 0);
+    table.base_note = &base_note_buf;
+    table.delta.fill(0);
 
-    for (int k = 0; k < n; ++k) {
-        const int64_t start = starts[static_cast<size_t>(k)];
-        const size_t lo = static_cast<size_t>(
-            std::lower_bound(chart.times.begin(), chart.times.end(), start) - chart.times.begin());
-        for (int i = 0; i < n; ++i) {
-            const float boost = slots[static_cast<size_t>(i)].live_boost;
-            if (boost == 0.0f)
-                continue;
-            const int64_t end = start + slots[static_cast<size_t>(i)].duration_ms;
-            const size_t hi = static_cast<size_t>(
-                std::lower_bound(chart.times.begin() + static_cast<ptrdiff_t>(lo),
-                                 chart.times.end(), end) -
+    bool all_disjoint = true;
+    int idx = 0;
+    while (idx < n) {
+        OverlapComponent comp;
+        const int first_k = ord[static_cast<size_t>(idx)];
+        comp.triggers[0] = first_k;
+        comp.count = 1;
+        int64_t comp_end = starts[first_k] + max_dur;
+        ++idx;
+        while (idx < n) {
+            const int next_k = ord[static_cast<size_t>(idx)];
+            if (starts[next_k] < comp_end) {
+                comp.triggers[static_cast<size_t>(comp.count++)] = next_k;
+                comp_end = std::max(comp_end, starts[next_k] + max_dur);
+                all_disjoint = false;
+                ++idx;
+            } else {
+                break;
+            }
+        }
+        const int64_t comp_start = starts[first_k];
+        comp.lo = static_cast<size_t>(
+            std::lower_bound(chart.times.begin(), chart.times.end(), comp_start) -
+            chart.times.begin());
+        if (comp.count == 1) {
+            comp.hi = static_cast<size_t>(
+                std::lower_bound(chart.times.begin() + static_cast<ptrdiff_t>(comp.lo),
+                                 chart.times.end(), comp_end) -
                 chart.times.begin());
-            int64_t d = 0;
-            if (slots[static_cast<size_t>(i)].perfect_only && !chart.all_notes_perfect_or_just) {
-                for (size_t j = lo; j < hi; ++j) {
-                    if (chart.note_is_perfect[j]) {
-                        d += score_note_native(params, j, boost) - base_note[j];
+            const int k = first_k;
+            for (int i = 0; i < n; ++i) {
+                const float boost = slots[i].live_boost;
+                if (boost == 0.0f)
+                    continue;
+                const int64_t end_ms = comp_start + slots[i].duration_ms;
+                const size_t hi = static_cast<size_t>(
+                    std::lower_bound(chart.times.begin() + static_cast<ptrdiff_t>(comp.lo),
+                                     chart.times.begin() + static_cast<ptrdiff_t>(comp.hi),
+                                     end_ms) -
+                    chart.times.begin());
+                int64_t d = 0;
+                if (slots[i].perfect_only && !chart.all_notes_perfect_or_just) {
+                    for (size_t j = comp.lo; j < hi; ++j) {
+                        if (chart.note_is_perfect[j]) {
+                            d += score_note_native(params, j, boost) - base_note_buf[j];
+                        }
+                    }
+                } else {
+                    for (size_t j = comp.lo; j < hi; ++j) {
+                        d += score_note_native(params, j, boost) - base_note_buf[j];
                     }
                 }
-            } else {
-                for (size_t j = lo; j < hi; ++j) {
-                    d += score_note_native(params, j, boost) - base_note[j];
-                }
+                table.delta[static_cast<size_t>(i * n + k)] = d;
             }
-            table.delta[static_cast<size_t>(i * n + k)] = d;
+        } else {
+            // Preserve trigger-index order so float32 live-boost accumulation matches score_order_native().
+            for (int a = 1; a < comp.count; ++a) {
+                const int key = comp.triggers[static_cast<size_t>(a)];
+                int b = a;
+                while (b > 0 && comp.triggers[static_cast<size_t>(b - 1)] > key) {
+                    comp.triggers[static_cast<size_t>(b)] =
+                        comp.triggers[static_cast<size_t>(b - 1)];
+                    --b;
+                }
+                comp.triggers[static_cast<size_t>(b)] = key;
+            }
+            comp.hi = static_cast<size_t>(
+                std::lower_bound(chart.times.begin() + static_cast<ptrdiff_t>(comp.lo),
+                                 chart.times.end(), comp_end) -
+                chart.times.begin());
         }
+        table.comps[static_cast<size_t>(table.comp_count++)] = comp;
     }
-    return table;
+    table.disjoint = all_disjoint;
+    table.ready = true;
 }
 
 bool resolve_slot_perfect_only(const std::vector<uint8_t> &flags, int member_idx) {
@@ -2682,11 +2796,12 @@ bool Engine::fast_score_applicable() const {
 double Engine::native_base_score(int64_t power) const {
     if (!fast_score_applicable())
         return -1.0;
-    const auto params = make_fast_score_params(problem_, chart_, power);
+    FastScoreScratch &scratch = fast_score_scratch();
+    fill_fast_score_params(problem_, chart_, power, scratch.params);
     int64_t total = 0;
-    const size_t note_count = params.before_live.size();
+    const size_t note_count = scratch.params.before_live.size();
     for (size_t i = 0; i < note_count; ++i) {
-        total += score_note_native(params, i, 0.0f);
+        total += score_note_native(scratch.params, i, 0.0f);
     }
     return static_cast<double>(total);
 }
@@ -2711,7 +2826,8 @@ double Engine::native_min_score(int64_t power, const Formation &formation) const
         difficulty < 0.0f || !std::isfinite(life) || life < 0.0f || !std::isfinite(assist) ||
         assist < 0.0f)
         return -1.0;
-    const auto params = make_fast_score_params(problem_, chart_, power);
+    FastScoreScratch &scratch = fast_score_scratch();
+    fill_fast_score_params(problem_, chart_, power, scratch.params);
     const auto &perf_flags = member_perfect_only();
     float min_boost = std::numeric_limits<float>::infinity();
     int64_t min_duration = std::numeric_limits<int64_t>::max();
@@ -2741,7 +2857,7 @@ double Engine::native_min_score(int64_t power, const Formation &formation) const
         starts[static_cast<size_t>(k)] = problem_.chart.skill_times_ms[static_cast<size_t>(k)];
         ends[static_cast<size_t>(k)] = starts[static_cast<size_t>(k)] + min_duration;
     }
-    const int64_t total = score_order_native(params, chart_, n, starts.data(), ends.data(),
+    const int64_t total = score_order_native(scratch.params, chart_, n, starts.data(), ends.data(),
                                              boosts.data(), perf.data());
     return static_cast<double>(total);
 }
@@ -2771,10 +2887,12 @@ bool Engine::for_each_score_order_fast(
     std::vector<int> permutation(static_cast<size_t>(n));
     std::iota(permutation.begin(), permutation.end(), 0);
 
-    if (fast_score_applicable()) {
-        const auto params = make_fast_score_params(problem_, chart_, base.power);
+    if (fast_score_applicable() && n <= kMaxTeam) {
+        FastScoreScratch &scratch = fast_score_scratch();
+        fill_fast_score_params(problem_, chart_, base.power, scratch.params);
         const auto &perf_flags = member_perfect_only();
-        std::vector<FastSlotInfo> fast_slots(static_cast<size_t>(n));
+        std::array<FastSlotInfo, kMaxTeam> fast_slots{};
+        std::array<int64_t, kMaxTeam> starts{};
         for (int i = 0; i < n; ++i) {
             const int mi = member_pos(original_slots[static_cast<size_t>(i)].member);
             fast_slots[static_cast<size_t>(i)] = {
@@ -2782,49 +2900,79 @@ bool Engine::for_each_score_order_fast(
                 static_cast<float>(original_slots[static_cast<size_t>(i)].live_boost),
                 resolve_slot_perfect_only(perf_flags, mi), mi,
                 snapshot_pos(original_slots[static_cast<size_t>(i)].snapshot)};
+            starts[static_cast<size_t>(i)] = problem_.chart.skill_times_ms[static_cast<size_t>(i)];
         }
-        std::vector<int64_t> starts(static_cast<size_t>(n)), ends(static_cast<size_t>(n));
-        std::vector<float> order_boosts(static_cast<size_t>(n));
-        std::vector<uint8_t> order_perf(static_cast<size_t>(n));
-        for (int k = 0; k < n; ++k)
-            starts[static_cast<size_t>(k)] = problem_.chart.skill_times_ms[static_cast<size_t>(k)];
-        const WindowDeltaTable deltas = build_window_deltas(params, chart_, starts, fast_slots);
-        std::vector<int> slots_at_trigger(static_cast<size_t>(n));
-        std::vector<double> per_pair(static_cast<size_t>(n));
+        WindowDeltaTable deltas;
+        build_window_deltas(scratch.params, chart_, n, starts.data(), fast_slots.data(),
+                            scratch.base_note, deltas);
+        std::array<int, kMaxTeam> slots_at_trigger{};
+        std::array<double, kMaxTeam> per_pair{};
         do {
             for (int i = 0; i < n; ++i)
                 slots_at_trigger[static_cast<size_t>(permutation[static_cast<size_t>(i)])] = i;
+            for (int k = 0; k < n; ++k) {
+                const FastSlotInfo &slot = fast_slots[static_cast<size_t>(slots_at_trigger[k])];
+                per_pair[static_cast<size_t>(k)] =
+                    grid[static_cast<size_t>(slot.member_idx)][static_cast<size_t>(slot.snap_idx)]
+                        [static_cast<size_t>(k)];
+            }
             int64_t total = 0;
-            if (deltas.disjoint) {
-                total = deltas.base_total;
-                for (int k = 0; k < n; ++k) {
-                    const int slot_idx = slots_at_trigger[static_cast<size_t>(k)];
-                    total += deltas.at(slot_idx, k);
-                    per_pair[static_cast<size_t>(k)] =
-                        grid[static_cast<size_t>(
-                            fast_slots[static_cast<size_t>(slot_idx)].member_idx)]
-                            [static_cast<size_t>(fast_slots[static_cast<size_t>(slot_idx)]
-                                                     .snap_idx)][static_cast<size_t>(k)];
-                }
+            if (deltas.ready) {
+                total = deltas.score_order(scratch.params, chart_, starts.data(), fast_slots.data(),
+                                           slots_at_trigger.data());
             } else {
+                std::array<int64_t, kMaxTeam> ends{};
+                std::array<float, kMaxTeam> order_boosts{};
+                std::array<uint8_t, kMaxTeam> order_perf{};
                 for (int k = 0; k < n; ++k) {
-                    const int slot_idx = slots_at_trigger[static_cast<size_t>(k)];
-                    ends[static_cast<size_t>(k)] =
-                        starts[static_cast<size_t>(k)] +
-                        fast_slots[static_cast<size_t>(slot_idx)].duration_ms;
-                    order_boosts[static_cast<size_t>(k)] =
-                        fast_slots[static_cast<size_t>(slot_idx)].live_boost;
-                    order_perf[static_cast<size_t>(k)] =
-                        fast_slots[static_cast<size_t>(slot_idx)].perfect_only ? 1 : 0;
-                    per_pair[static_cast<size_t>(k)] =
-                        grid[static_cast<size_t>(
-                            fast_slots[static_cast<size_t>(slot_idx)].member_idx)]
-                            [static_cast<size_t>(fast_slots[static_cast<size_t>(slot_idx)]
-                                                     .snap_idx)][static_cast<size_t>(k)];
+                    const FastSlotInfo &slot = fast_slots[static_cast<size_t>(slots_at_trigger[k])];
+                    ends[static_cast<size_t>(k)] = starts[static_cast<size_t>(k)] + slot.duration_ms;
+                    order_boosts[static_cast<size_t>(k)] = slot.live_boost;
+                    order_perf[static_cast<size_t>(k)] = slot.perfect_only ? 1 : 0;
                 }
-                total = score_order_native(params, chart_, n, starts.data(), ends.data(),
+                total = score_order_native(scratch.params, chart_, n, starts.data(), ends.data(),
                                            order_boosts.data(), order_perf.data());
             }
+            const double weight_factor = 1.0 + numpy_sum(per_pair.data(), static_cast<size_t>(n));
+            const double index = static_cast<double>(base.power) * weight_factor;
+            if (!visitor(static_cast<double>(total), index, permutation))
+                return false;
+        } while (std::next_permutation(permutation.begin(), permutation.end()));
+        return true;
+    } else if (fast_score_applicable()) {
+        FastScoreScratch &scratch = fast_score_scratch();
+        fill_fast_score_params(problem_, chart_, base.power, scratch.params);
+        const auto &perf_flags = member_perfect_only();
+        std::vector<FastSlotInfo> fast_slots(static_cast<size_t>(n));
+        std::vector<int64_t> starts(static_cast<size_t>(n)), ends(static_cast<size_t>(n));
+        std::vector<float> order_boosts(static_cast<size_t>(n));
+        std::vector<uint8_t> order_perf(static_cast<size_t>(n));
+        std::vector<int> slots_at_trigger(static_cast<size_t>(n));
+        std::vector<double> per_pair(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+            const int mi = member_pos(original_slots[static_cast<size_t>(i)].member);
+            fast_slots[static_cast<size_t>(i)] = {
+                original_slots[static_cast<size_t>(i)].duration_ms,
+                static_cast<float>(original_slots[static_cast<size_t>(i)].live_boost),
+                resolve_slot_perfect_only(perf_flags, mi), mi,
+                snapshot_pos(original_slots[static_cast<size_t>(i)].snapshot)};
+            starts[static_cast<size_t>(i)] = problem_.chart.skill_times_ms[static_cast<size_t>(i)];
+        }
+        do {
+            for (int i = 0; i < n; ++i)
+                slots_at_trigger[static_cast<size_t>(permutation[static_cast<size_t>(i)])] = i;
+            for (int k = 0; k < n; ++k) {
+                const FastSlotInfo &slot = fast_slots[static_cast<size_t>(slots_at_trigger[k])];
+                ends[static_cast<size_t>(k)] = starts[static_cast<size_t>(k)] + slot.duration_ms;
+                order_boosts[static_cast<size_t>(k)] = slot.live_boost;
+                order_perf[static_cast<size_t>(k)] = slot.perfect_only ? 1 : 0;
+                per_pair[static_cast<size_t>(k)] =
+                    grid[static_cast<size_t>(slot.member_idx)][static_cast<size_t>(slot.snap_idx)]
+                        [static_cast<size_t>(k)];
+            }
+            const int64_t total =
+                score_order_native(scratch.params, chart_, n, starts.data(), ends.data(),
+                                   order_boosts.data(), order_perf.data());
             const double weight_factor = 1.0 + numpy_sum(per_pair.data(), per_pair.size());
             const double index = static_cast<double>(base.power) * weight_factor;
             if (!visitor(static_cast<double>(total), index, permutation))
@@ -2884,16 +3032,14 @@ Evaluation Engine::evaluate_theoretical(const Formation &formation, bool detail)
     int64_t count = 0;
     std::vector<int> best_permutation = permutation;
 
-    const bool fast_applicable = fast_score_applicable();
-    FastScoreParams params;
-    std::vector<FastSlotInfo> fast_slots(static_cast<size_t>(n));
-    std::vector<int64_t> starts(static_cast<size_t>(n)), ends(static_cast<size_t>(n));
-    std::vector<float> order_boosts(static_cast<size_t>(n));
-    std::vector<uint8_t> order_perf(static_cast<size_t>(n));
-    std::vector<int> slots_at_trigger(static_cast<size_t>(n));
+    const bool fast_applicable = fast_score_applicable() && n <= kMaxTeam;
+    FastScoreScratch &scratch = fast_score_scratch();
+    std::array<FastSlotInfo, kMaxTeam> fast_slots{};
+    std::array<int64_t, kMaxTeam> starts{};
+    std::array<int, kMaxTeam> slots_at_trigger{};
     WindowDeltaTable deltas;
     if (fast_applicable) {
-        params = make_fast_score_params(problem_, chart_, base.power);
+        fill_fast_score_params(problem_, chart_, base.power, scratch.params);
         const auto &perf_flags = member_perfect_only();
         for (int i = 0; i < n; ++i) {
             const int mi = member_pos(original_slots[static_cast<size_t>(i)].member);
@@ -2902,34 +3048,18 @@ Evaluation Engine::evaluate_theoretical(const Formation &formation, bool detail)
                 static_cast<float>(original_slots[static_cast<size_t>(i)].live_boost),
                 resolve_slot_perfect_only(perf_flags, mi), mi,
                 snapshot_pos(original_slots[static_cast<size_t>(i)].snapshot)};
+            starts[static_cast<size_t>(i)] = problem_.chart.skill_times_ms[static_cast<size_t>(i)];
         }
-        for (int k = 0; k < n; ++k)
-            starts[static_cast<size_t>(k)] = problem_.chart.skill_times_ms[static_cast<size_t>(k)];
-        deltas = build_window_deltas(params, chart_, starts, fast_slots);
+        build_window_deltas(scratch.params, chart_, n, starts.data(), fast_slots.data(),
+                            scratch.base_note, deltas);
     }
     do {
         double score = 0;
-        if (fast_applicable) {
+        if (fast_applicable && deltas.ready) {
             for (int i = 0; i < n; ++i)
                 slots_at_trigger[static_cast<size_t>(permutation[static_cast<size_t>(i)])] = i;
-            if (deltas.disjoint) {
-                int64_t total = deltas.base_total;
-                for (int k = 0; k < n; ++k)
-                    total += deltas.at(slots_at_trigger[static_cast<size_t>(k)], k);
-                score = static_cast<double>(total);
-            } else {
-                for (int k = 0; k < n; ++k) {
-                    const auto &slot =
-                        fast_slots[static_cast<size_t>(slots_at_trigger[static_cast<size_t>(k)])];
-                    ends[static_cast<size_t>(k)] =
-                        starts[static_cast<size_t>(k)] + slot.duration_ms;
-                    order_boosts[static_cast<size_t>(k)] = slot.live_boost;
-                    order_perf[static_cast<size_t>(k)] = slot.perfect_only ? 1 : 0;
-                }
-                score = static_cast<double>(score_order_native(params, chart_, n, starts.data(),
-                                                               ends.data(), order_boosts.data(),
-                                                               order_perf.data()));
-            }
+            score = static_cast<double>(deltas.score_order(
+                scratch.params, chart_, starts.data(), fast_slots.data(), slots_at_trigger.data()));
         } else {
             auto slots = original_slots;
             for (int i = 0; i < n; ++i)
@@ -2998,99 +3128,178 @@ Evaluation Engine::evaluate_theoretical(const Formation &formation, bool detail)
 std::optional<Evaluation> Engine::evaluate_best_order(const Formation &formation,
                                                       const NativeScoreBound &bound, double cutoff,
                                                       ScoreOrderStats &stats) const {
-    EvalOptions options;
-    options.order_search = "given";
-    options.calculate_score = false;
-    const Evaluation base = evaluate(formation, options);
     const int n = team_size();
+    if (n <= 0 || n > kMaxTeam || formation.slots.size() != static_cast<size_t>(n)) {
+        throw SpecError("收益矩阵形状 (" + std::to_string(formation.slots.size()) +
+                        ",) 与 team_size=" + std::to_string(n) + " 不符");
+    }
+    const int leader_idx = member_pos(formation.leader);
+    if (leader_idx < 0)
+        throw SpecError("队长 " + std::to_string(formation.leader) + " 不在可用成员中");
+
+    // Match evaluate()'s stable_sort by trigger without allocating an Evaluation on pruned leaves.
+    std::array<int, kMaxTeam> slot_order{};
+    for (int i = 0; i < n; ++i)
+        slot_order[static_cast<size_t>(i)] = i;
+    std::stable_sort(slot_order.begin(), slot_order.begin() + n, [&](int a, int b) {
+        return formation.slots[static_cast<size_t>(a)].trigger <
+               formation.slots[static_cast<size_t>(b)].trigger;
+    });
+
+    const bool leader_has_formation =
+        rules_.leader_has_formation_conditions(*members_[static_cast<size_t>(leader_idx)]);
+    const PowerMatrix *matrix =
+        leader_has_formation ? nullptr : &power_matrix(static_cast<size_t>(leader_idx));
+    const PowerMatrix *base_matrix = leader_has_formation ? &base_power_matrix() : nullptr;
+
+    std::array<int, kMaxTeam> member_indices{};
+    std::array<int, kMaxTeam> snap_indices{};
+    for (int i = 0; i < n; ++i) {
+        const Slot &slot = formation.slots[static_cast<size_t>(slot_order[static_cast<size_t>(i)])];
+        const int mi = member_pos(slot.member);
+        if (mi < 0)
+            throw SpecError("成员 " + std::to_string(slot.member) + " 不在可用成员中");
+        const int si = snapshot_pos(slot.snapshot);
+        if (si < 0)
+            throw SpecError("Snapshot " + std::to_string(slot.snapshot) + " 不在可用卡池中");
+        member_indices[static_cast<size_t>(i)] = mi;
+        snap_indices[static_cast<size_t>(i)] = si;
+    }
+
+    std::vector<const Member *> team;
+    if (leader_has_formation) {
+        team.reserve(static_cast<size_t>(n));
+        for (const Slot &slot : formation.slots)
+            team.push_back(members_[static_cast<size_t>(member_pos(slot.member))]);
+    }
+
+    const auto &dur_matrix = durations();
+    const auto &boost_values = boosts();
+    const auto &perf_flags = member_perfect_only();
+    const int snap_count = static_cast<int>(snapshots().size());
+    std::array<int64_t, kMaxTeam> slot_powers{};
+    std::array<int, kMaxTeam> pair_ids{};
+    std::array<FastSlotInfo, kMaxTeam> fast_slots{};
+    std::array<int64_t, kMaxTeam> starts{};
+    int64_t total_power = 0;
+    for (int i = 0; i < n; ++i) {
+        const int mi = member_indices[static_cast<size_t>(i)];
+        const int si = snap_indices[static_cast<size_t>(i)];
+        const int64_t sp = matrix ? (*matrix)[static_cast<size_t>(mi)][static_cast<size_t>(si)]
+                                  : (*base_matrix)[static_cast<size_t>(mi)][static_cast<size_t>(si)] +
+                                        leader_power_delta(static_cast<size_t>(leader_idx),
+                                                           static_cast<size_t>(mi), &team);
+        slot_powers[static_cast<size_t>(i)] = sp;
+        total_power += sp;
+        pair_ids[static_cast<size_t>(i)] = mi * snap_count + si;
+        fast_slots[static_cast<size_t>(i)] = {
+            dur_matrix[static_cast<size_t>(mi)][static_cast<size_t>(si)],
+            static_cast<float>(boost_values[static_cast<size_t>(mi)]),
+            resolve_slot_perfect_only(perf_flags, mi), mi, si};
+        starts[static_cast<size_t>(i)] = problem_.chart.skill_times_ms[static_cast<size_t>(i)];
+    }
+
     struct Order {
-        std::vector<int> positions;
-        double cap;
+        std::array<int, kMaxTeam> positions{};
+        double cap = 0.0;
     };
-    std::vector<Order> orders;
-    std::vector<int> positions(static_cast<size_t>(n));
-    std::iota(positions.begin(), positions.end(), 0);
+    constexpr size_t kMaxPerms = 120;
+    std::array<Order, kMaxPerms> orders{};
+    size_t order_count = 0;
+    std::array<int, kMaxTeam> positions{};
+    for (int i = 0; i < n; ++i)
+        positions[static_cast<size_t>(i)] = i;
     do {
-        double gain = 0;
+        double gain = 0.0;
         for (int i = 0; i < n; ++i) {
-            const auto &slot = base.slots[static_cast<size_t>(i)];
-            const int pair = member_pos(slot.member) * static_cast<int>(snapshots().size()) +
-                             snapshot_pos(slot.snapshot);
+            const int pair = pair_ids[static_cast<size_t>(i)];
             gain = std::nextafter(gain + bound.gains[static_cast<size_t>(pair)][static_cast<size_t>(
                                              positions[static_cast<size_t>(i)])],
                                   std::numeric_limits<double>::infinity());
         }
-        orders.push_back(
-            {positions, NativeScoreBound::upper(base.power, gain, bound.base, bound.max_power, n,
-                                                chart_.times.size())});
-    } while (std::next_permutation(positions.begin(), positions.end()));
-    std::stable_sort(orders.begin(), orders.end(),
-                     [](const Order &a, const Order &b) { return a.cap > b.cap; });
-    const auto params = make_fast_score_params(problem_, chart_, base.power);
-    const auto &perf_flags = member_perfect_only();
-    std::vector<FastSlotInfo> fast_slots(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) {
-        const auto &slot = base.slots[static_cast<size_t>(i)];
-        const int mi = member_pos(slot.member);
-        fast_slots[static_cast<size_t>(i)] = {slot.duration_ms, static_cast<float>(slot.live_boost),
-                                              resolve_slot_perfect_only(perf_flags, mi), mi,
-                                              snapshot_pos(slot.snapshot)};
-    }
-    std::vector<int64_t> starts(static_cast<size_t>(n)), ends(static_cast<size_t>(n));
-    std::vector<float> order_boosts(static_cast<size_t>(n));
-    std::vector<uint8_t> order_perf(static_cast<size_t>(n));
-    for (int k = 0; k < n; ++k)
-        starts[static_cast<size_t>(k)] = problem_.chart.skill_times_ms[static_cast<size_t>(k)];
-    const WindowDeltaTable deltas = build_window_deltas(params, chart_, starts, fast_slots);
-    std::vector<int> slots(static_cast<size_t>(n));
-    std::vector<int> best;
-    for (const auto &order : orders) {
-        if (order.cap <= cutoff) {
+        const double cap = NativeScoreBound::upper(total_power, gain, bound.base, bound.max_power,
+                                                   n, chart_.times.size());
+        if (cap <= cutoff) {
             ++stats.pruned;
-            continue;
+        } else {
+            orders[order_count].positions = positions;
+            orders[order_count].cap = cap;
+            ++order_count;
+        }
+    } while (std::next_permutation(positions.begin(), positions.begin() + n));
+    if (order_count == 0)
+        return std::nullopt;
+    std::stable_sort(orders.begin(), orders.begin() + static_cast<ptrdiff_t>(order_count),
+                     [](const Order &a, const Order &b) { return a.cap > b.cap; });
+
+    FastScoreScratch &scratch = fast_score_scratch();
+    fill_fast_score_params(problem_, chart_, total_power, scratch.params);
+    WindowDeltaTable deltas;
+    build_window_deltas(scratch.params, chart_, n, starts.data(), fast_slots.data(),
+                        scratch.base_note, deltas);
+    std::array<int, kMaxTeam> slots_at_trigger{};
+    std::array<int64_t, kMaxTeam> ends{};
+    std::array<float, kMaxTeam> order_boosts{};
+    std::array<uint8_t, kMaxTeam> order_perf{};
+    bool found_best = false;
+    std::array<int, kMaxTeam> best_pos{};
+    for (size_t oi = 0; oi < order_count; ++oi) {
+        const Order &order = orders[oi];
+        if (order.cap <= cutoff) {
+            stats.pruned += static_cast<int64_t>(order_count - oi);
+            break;
         }
         for (int i = 0; i < n; ++i)
-            slots[static_cast<size_t>(order.positions[static_cast<size_t>(i)])] = i;
+            slots_at_trigger[static_cast<size_t>(order.positions[static_cast<size_t>(i)])] = i;
         int64_t total = 0;
-        if (deltas.disjoint) {
-            total = deltas.base_total;
-            for (int k = 0; k < n; ++k)
-                total += deltas.at(slots[static_cast<size_t>(k)], k);
+        if (deltas.ready) {
+            total = deltas.score_order(scratch.params, chart_, starts.data(), fast_slots.data(),
+                                       slots_at_trigger.data());
         } else {
             for (int k = 0; k < n; ++k) {
-                const auto &slot = fast_slots[static_cast<size_t>(slots[static_cast<size_t>(k)])];
+                const FastSlotInfo &slot = fast_slots[static_cast<size_t>(slots_at_trigger[k])];
                 ends[static_cast<size_t>(k)] = starts[static_cast<size_t>(k)] + slot.duration_ms;
                 order_boosts[static_cast<size_t>(k)] = slot.live_boost;
                 order_perf[static_cast<size_t>(k)] = slot.perfect_only ? 1 : 0;
             }
-            total = score_order_native(params, chart_, n, starts.data(), ends.data(),
+            total = score_order_native(scratch.params, chart_, n, starts.data(), ends.data(),
                                        order_boosts.data(), order_perf.data());
         }
         ++stats.evaluated;
         if (total > cutoff) {
             cutoff = static_cast<double>(total);
-            best = order.positions;
+            best_pos = order.positions;
+            found_best = true;
         }
     }
-    if (best.empty())
+    if (!found_best)
         return std::nullopt;
-    Evaluation result = base;
-    for (int i = 0; i < n; ++i)
-        result.slots[static_cast<size_t>(i)].trigger = best[static_cast<size_t>(i)] + 1;
-    std::sort(
-        result.slots.begin(), result.slots.end(),
-        [](const SlotEval &left, const SlotEval &right) { return left.trigger < right.trigger; });
+
+    Evaluation result;
+    result.leader = formation.leader;
+    result.power = total_power;
+    result.slots.resize(static_cast<size_t>(n));
     const auto &grid = gains();
-    std::vector<double> per_pair(static_cast<size_t>(n));
-    for (int k = 0; k < n; ++k) {
-        auto &slot = result.slots[static_cast<size_t>(k)];
-        per_pair[static_cast<size_t>(k)] =
-            grid[static_cast<size_t>(member_pos(slot.member))]
-                [static_cast<size_t>(snapshot_pos(slot.snapshot))][static_cast<size_t>(k)];
-        slot.weighted_skill_gain = per_pair[static_cast<size_t>(k)];
+    std::array<double, kMaxTeam> per_pair{};
+    for (int i = 0; i < n; ++i) {
+        const int k = best_pos[static_cast<size_t>(i)];
+        const FastSlotInfo &fs = fast_slots[static_cast<size_t>(i)];
+        const double gain =
+            grid[static_cast<size_t>(fs.member_idx)][static_cast<size_t>(fs.snap_idx)]
+                [static_cast<size_t>(k)];
+        SlotEval slot;
+        slot.trigger = k + 1;
+        slot.member = members_[static_cast<size_t>(fs.member_idx)]->id;
+        slot.snapshot = snapshots_[static_cast<size_t>(fs.snap_idx)]->id;
+        slot.duration_ms = fs.duration_ms;
+        slot.power = slot_powers[static_cast<size_t>(i)];
+        slot.live_boost = boost_values[static_cast<size_t>(fs.member_idx)];
+        slot.weighted_skill_gain = gain;
+        result.slots[static_cast<size_t>(k)] = std::move(slot);
+        per_pair[static_cast<size_t>(k)] = gain;
     }
-    result.weight_factor = 1.0 + numpy_sum(per_pair.data(), per_pair.size());
-    result.index = static_cast<double>(result.power) * result.weight_factor;
+    result.weight_factor = 1.0 + numpy_sum(per_pair.data(), static_cast<size_t>(n));
+    result.index = static_cast<double>(total_power) * result.weight_factor;
     populate_estimated_score(result);
     result.ranking_objective = "theoretical_score";
     result.ranking_score = cutoff;
@@ -3099,17 +3308,17 @@ std::optional<Evaluation> Engine::evaluate_best_order(const Formation &formation
 
 std::optional<Evaluation> Engine::evaluate_mean_if_above(const Formation &formation, double cutoff,
                                                          ScoreOrderStats &stats) const {
-    if (!fast_score_applicable()) {
+    const int n = team_size();
+    if (!fast_score_applicable() || n <= 0 || n > kMaxTeam) {
         Evaluation eval = evaluate_mean(formation, false);
         int64_t orders = 1;
-        for (int i = 2; i <= team_size(); ++i)
+        for (int i = 2; i <= n; ++i)
             orders *= i;
         stats.evaluated += orders;
         if (!eval.ranking_score || *eval.ranking_score <= cutoff)
             return std::nullopt;
         return eval;
     }
-    const int n = team_size();
     if (formation.slots.size() != static_cast<size_t>(n))
         throw SpecError("formation.slots 数量与 settings.team_size 不一致");
     int64_t fact_n = 1;
@@ -3125,8 +3334,9 @@ std::optional<Evaluation> Engine::evaluate_mean_if_above(const Formation &format
     const PowerMatrix *matrix =
         leader_has_formation ? nullptr : &power_matrix(static_cast<size_t>(leader_idx));
     const PowerMatrix *base_matrix = leader_has_formation ? &base_power_matrix() : nullptr;
-    std::vector<int> member_indices(static_cast<size_t>(n));
-    std::vector<int> snap_indices(static_cast<size_t>(n));
+
+    std::array<int, kMaxTeam> member_indices{};
+    std::array<int, kMaxTeam> snap_indices{};
     for (int i = 0; i < n; ++i) {
         const int mi = member_pos(formation.slots[static_cast<size_t>(i)].member);
         if (mi < 0)
@@ -3144,33 +3354,42 @@ std::optional<Evaluation> Engine::evaluate_mean_if_above(const Formation &format
     std::vector<const Member *> team;
     if (leader_has_formation) {
         team.reserve(static_cast<size_t>(n));
-        for (int mi : member_indices)
-            team.push_back(members_[static_cast<size_t>(mi)]);
+        for (int i = 0; i < n; ++i)
+            team.push_back(members_[static_cast<size_t>(member_indices[static_cast<size_t>(i)])]);
     }
     const auto &dur_matrix = durations();
     const auto &boost_values = boosts();
     const auto &perf_flags = member_perfect_only();
-    std::vector<FastSlotInfo> fast_slots(static_cast<size_t>(n));
+    std::array<int64_t, kMaxTeam> slot_powers{};
+    std::array<FastSlotInfo, kMaxTeam> fast_slots{};
+    std::array<int64_t, kMaxTeam> starts{};
     int64_t total_power = 0;
     for (int i = 0; i < n; ++i) {
         const int mi = member_indices[static_cast<size_t>(i)];
         const int si = snap_indices[static_cast<size_t>(i)];
-        total_power += matrix ? (*matrix)[static_cast<size_t>(mi)][static_cast<size_t>(si)]
-                              : (*base_matrix)[static_cast<size_t>(mi)][static_cast<size_t>(si)] +
-                                    leader_power_delta(static_cast<size_t>(leader_idx),
-                                                       static_cast<size_t>(mi), &team);
+        const int64_t sp = matrix ? (*matrix)[static_cast<size_t>(mi)][static_cast<size_t>(si)]
+                                  : (*base_matrix)[static_cast<size_t>(mi)][static_cast<size_t>(si)] +
+                                        leader_power_delta(static_cast<size_t>(leader_idx),
+                                                           static_cast<size_t>(mi), &team);
+        slot_powers[static_cast<size_t>(i)] = sp;
+        total_power += sp;
         fast_slots[static_cast<size_t>(i)] = {
             dur_matrix[static_cast<size_t>(mi)][static_cast<size_t>(si)],
             static_cast<float>(boost_values[static_cast<size_t>(mi)]),
             resolve_slot_perfect_only(perf_flags, mi), mi, si};
+        starts[static_cast<size_t>(i)] = problem_.chart.skill_times_ms[static_cast<size_t>(i)];
     }
 
-    const auto params = make_fast_score_params(problem_, chart_, total_power);
-    std::vector<int64_t> starts(static_cast<size_t>(n));
-    for (int k = 0; k < n; ++k)
-        starts[static_cast<size_t>(k)] = problem_.chart.skill_times_ms[static_cast<size_t>(k)];
-    const WindowDeltaTable deltas = build_window_deltas(params, chart_, starts, fast_slots);
+    FastScoreScratch &scratch = fast_score_scratch();
+    fill_fast_score_params(problem_, chart_, total_power, scratch.params);
+    WindowDeltaTable deltas;
+    build_window_deltas(scratch.params, chart_, n, starts.data(), fast_slots.data(),
+                        scratch.base_note, deltas);
     double mean_score = 0.0;
+    double maximum = -std::numeric_limits<double>::infinity();
+    double minimum = std::numeric_limits<double>::infinity();
+    std::array<int, kMaxTeam> best_perm{};
+    bool have_order_stats = false;
     if (deltas.disjoint) {
         int64_t delta_sum = 0;
         for (int i = 0; i < n; ++i)
@@ -3182,33 +3401,112 @@ std::optional<Evaluation> Engine::evaluate_mean_if_above(const Formation &format
             static_cast<long double>(delta_sum) * static_cast<long double>(fact_nm1);
         mean_score = static_cast<double>(exact_sum / static_cast<long double>(fact_n));
     } else {
-        std::vector<int> perm(static_cast<size_t>(n));
-        std::iota(perm.begin(), perm.end(), 0);
-        std::vector<int64_t> ends(static_cast<size_t>(n));
-        std::vector<float> order_boosts(static_cast<size_t>(n));
-        std::vector<uint8_t> order_perf(static_cast<size_t>(n));
-        std::vector<int> slots_at_trigger(static_cast<size_t>(n));
+        std::array<int, kMaxTeam> perm{};
+        for (int i = 0; i < n; ++i)
+            perm[static_cast<size_t>(i)] = i;
+        std::array<int, kMaxTeam> slots_at_trigger{};
+        std::array<int64_t, kMaxTeam> ends{};
+        std::array<float, kMaxTeam> order_boosts{};
+        std::array<uint8_t, kMaxTeam> order_perf{};
         double sum = 0.0;
         do {
             for (int i = 0; i < n; ++i)
                 slots_at_trigger[static_cast<size_t>(perm[static_cast<size_t>(i)])] = i;
-            for (int k = 0; k < n; ++k) {
-                const auto &slot =
-                    fast_slots[static_cast<size_t>(slots_at_trigger[static_cast<size_t>(k)])];
-                ends[static_cast<size_t>(k)] = starts[static_cast<size_t>(k)] + slot.duration_ms;
-                order_boosts[static_cast<size_t>(k)] = slot.live_boost;
-                order_perf[static_cast<size_t>(k)] = slot.perfect_only ? 1 : 0;
+            int64_t sc_i = 0;
+            if (deltas.ready) {
+                sc_i = deltas.score_order(scratch.params, chart_, starts.data(), fast_slots.data(),
+                                          slots_at_trigger.data());
+            } else {
+                for (int k = 0; k < n; ++k) {
+                    const FastSlotInfo &slot = fast_slots[static_cast<size_t>(slots_at_trigger[k])];
+                    ends[static_cast<size_t>(k)] = starts[static_cast<size_t>(k)] + slot.duration_ms;
+                    order_boosts[static_cast<size_t>(k)] = slot.live_boost;
+                    order_perf[static_cast<size_t>(k)] = slot.perfect_only ? 1 : 0;
+                }
+                sc_i = score_order_native(scratch.params, chart_, n, starts.data(), ends.data(),
+                                          order_boosts.data(), order_perf.data());
             }
-            sum += static_cast<double>(score_order_native(params, chart_, n, starts.data(),
-                                                          ends.data(), order_boosts.data(),
-                                                          order_perf.data()));
-        } while (std::next_permutation(perm.begin(), perm.end()));
+            const double sc = static_cast<double>(sc_i);
+            if (sc > maximum) {
+                maximum = sc;
+                best_perm = perm;
+            }
+            minimum = std::min(minimum, sc);
+            sum += sc;
+        } while (std::next_permutation(perm.begin(), perm.begin() + n));
         mean_score = sum / static_cast<double>(fact_n);
+        have_order_stats = true;
     }
     if (mean_score <= cutoff) {
         return std::nullopt;
     }
-    return evaluate_mean(formation, false);
+
+    // Reuse the delta table on winning hits instead of calling evaluate_mean() a second time.
+    if (!have_order_stats) {
+        std::array<int, kMaxTeam> perm{};
+        for (int i = 0; i < n; ++i)
+            perm[static_cast<size_t>(i)] = i;
+        std::array<int, kMaxTeam> slots_at_trigger{};
+        do {
+            for (int i = 0; i < n; ++i)
+                slots_at_trigger[static_cast<size_t>(perm[static_cast<size_t>(i)])] = i;
+            int64_t sc_i = deltas.base_total;
+            for (int k = 0; k < n; ++k)
+                sc_i += deltas.at(slots_at_trigger[static_cast<size_t>(k)], k);
+            const double sc = static_cast<double>(sc_i);
+            if (sc > maximum) {
+                maximum = sc;
+                best_perm = perm;
+            }
+            minimum = std::min(minimum, sc);
+        } while (std::next_permutation(perm.begin(), perm.begin() + n));
+    }
+
+    Evaluation result;
+    result.leader = formation.leader;
+    result.power = total_power;
+    result.slots.resize(static_cast<size_t>(n));
+    const auto &grid = gains();
+    std::array<double, kMaxTeam> per_pair{};
+    for (int i = 0; i < n; ++i) {
+        const int k = best_perm[static_cast<size_t>(i)];
+        const FastSlotInfo &fs = fast_slots[static_cast<size_t>(i)];
+        const double gain =
+            grid[static_cast<size_t>(fs.member_idx)][static_cast<size_t>(fs.snap_idx)]
+                [static_cast<size_t>(k)];
+        SlotEval slot;
+        slot.trigger = k + 1;
+        slot.member = members_[static_cast<size_t>(fs.member_idx)]->id;
+        slot.snapshot = snapshots_[static_cast<size_t>(fs.snap_idx)]->id;
+        slot.duration_ms = fs.duration_ms;
+        slot.power = slot_powers[static_cast<size_t>(i)];
+        slot.live_boost = boost_values[static_cast<size_t>(fs.member_idx)];
+        slot.weighted_skill_gain = gain;
+        result.slots[static_cast<size_t>(k)] = std::move(slot);
+        per_pair[static_cast<size_t>(k)] = gain;
+    }
+    result.weight_factor = 1.0 + numpy_sum(per_pair.data(), static_cast<size_t>(n));
+    result.index = static_cast<double>(total_power) * result.weight_factor;
+    populate_estimated_score(result);
+
+    Json order = Json::array();
+    for (int k = 0; k < n; ++k)
+        order.push_back(Json(result.slots[static_cast<size_t>(k)].member));
+    result.ranking_objective = "mean_score";
+    result.ranking_score = mean_score;
+    result.has_order = true;
+    result.order_analysis = Json::object();
+    result.order_analysis.set("activation_order", Json("random_permutation"));
+    result.order_analysis.set("best_order_is_controllable", Json(false));
+    result.order_analysis.set("best_score_order", std::move(order));
+    result.order_analysis.set("best_score", Json(maximum));
+    result.order_analysis.set("mean_score", Json(mean_score));
+    result.order_analysis.set("worst_score", Json(minimum));
+    result.order_analysis.set("score_permutations", Json(fact_n));
+    result.order_analysis.set("order_search_complete", Json(true));
+    result.warnings.push_back(
+        "ranking_score 是 AP、恒定生命条件下随机技能顺序的模型平均分；不是每局保证得分。");
+    return result;
 }
 
 Evaluation Engine::evaluate_mean(const Formation &formation, bool detail) const {
