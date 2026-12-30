@@ -60,4 +60,4 @@ python3 tools/gekisou.py rank -p gekisou-problem.json -k 5
 
 ## 许可证
 
-[MIT](LICENSE)。谱面转换器见 [nnnotes-LICENSE](tools/nnnotes-LICENSE)；激奏算法移植自 [haneoka-gakuen/haneoka](https://github.com/haneoka-gakuen/haneoka)（MPL-2.0）。
+[MIT](LICENSE)。谱面转换器见 [nnnotes-LICENSE](tools/nnnotes-LICENSE)。
