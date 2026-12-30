@@ -2650,9 +2650,11 @@ private:
 class Factory {
 public:
     Factory(const EngineMaster &master, const std::vector<Performer> &deck, int32_t initial_life,
-            int32_t skill_target_music_type, int32_t initial_time_ms = 0)
+            int32_t skill_target_music_type, int32_t initial_time_ms = 0,
+            const std::vector<int32_t> &song_bands = {})
         : master_(master), deck_(deck), initial_life_(initial_life),
-          skill_target_music_type_(skill_target_music_type), initial_time_ms_(initial_time_ms) {}
+          skill_target_music_type_(skill_target_music_type), initial_time_ms_(initial_time_ms),
+          song_bands_(song_bands) {}
 
     std::shared_ptr<Checker> group(int32_t gid, size_t k) const {
         if (!gid)
@@ -2714,13 +2716,18 @@ public:
         case 3005: {
             int32_t count = 0;
             if (c.type <= 3001) {
-                for (size_t idx = 0; idx < deck_.size(); ++idx) {
-                    if (c.type == 3001 && idx == k)
-                        continue;
-                    for (int32_t tid : c.target_ids) {
-                        if (performer_matches(deck_[idx], master_.targets.at(tid))) {
-                            ++count;
-                            break;
+                if (c.target_ids.empty()) {
+                    count = static_cast<int32_t>(deck_.size()) -
+                            ((c.type == 3001 && k < deck_.size()) ? 1 : 0);
+                } else {
+                    for (size_t idx = 0; idx < deck_.size(); ++idx) {
+                        if (c.type == 3001 && idx == k)
+                            continue;
+                        for (int32_t tid : c.target_ids) {
+                            if (performer_matches(deck_[idx], master_.targets.at(tid))) {
+                                ++count;
+                                break;
+                            }
                         }
                     }
                 }
@@ -2831,6 +2838,20 @@ private:
         case 4011:
             ch = std::make_shared<ProbabilityChecker>(f32(f32(v0) / 100.0f));
             break;
+        case 4013: {
+            // 乐曲乐队目标匹配（如 Fes 快照按乐曲乐队触发延长）
+            bool ok = false;
+            for (int32_t id : c.target_ids) {
+                int32_t bid = master_.targets.at(id).band_id;
+                if (bid != 0 &&
+                    std::find(song_bands_.begin(), song_bands_.end(), bid) != song_bands_.end()) {
+                    ok = true;
+                    break;
+                }
+            }
+            ch = std::make_shared<FixedChecker>(ok);
+            break;
+        }
         case 5000: {
             bool ok = false;
             if (k < deck_.size()) {
@@ -2917,6 +2938,7 @@ private:
     int32_t initial_life_;
     int32_t skill_target_music_type_;
     int32_t initial_time_ms_;
+    std::vector<int32_t> song_bands_;
 };
 
 struct EffectState {
@@ -3540,7 +3562,8 @@ public:
             auto it = live.phases.find(type);
             return it != live.phases.end() ? it->second : 1;
         };
-        Factory factory(master, deck, live.life_base, params.skill_target_music_type);
+        Factory factory(master, deck, live.life_base, params.skill_target_music_type, 0,
+                        params.song_bands);
         auto add_effect_row = [&](const SkillEffectRow &r) -> size_t {
             std::vector<int32_t> targets;
             for (int32_t t : r.target_ids)
@@ -3612,7 +3635,8 @@ public:
                     add_effect_row(r),
                     cum_id ? std::function<std::shared_ptr<Cumulative>()>([&master, &deck, &live,
                                                                            &params, cum_id, k]() {
-                        Factory f(master, deck, live.life_base, params.skill_target_music_type);
+                        Factory f(master, deck, live.life_base, params.skill_target_music_type, 0,
+                                  params.song_bands);
                         return f.cumulative(cum_id, k);
                     })
                            : nullptr,
@@ -4336,9 +4360,10 @@ private:
 
 } // namespace
 
-std::pair<float, std::vector<MissRule>> compute_luck_readers(const EngineMaster &master,
-                                                             const std::vector<Performer> &deck) {
-    Factory factory(master, deck, master.live.life_base, 0);
+std::pair<float, std::vector<MissRule>>
+compute_luck_readers(const EngineMaster &master, const std::vector<Performer> &deck,
+                     int32_t skill_target_music_type, const std::vector<int32_t> &song_bands) {
+    Factory factory(master, deck, master.live.life_base, skill_target_music_type, 0, song_bands);
     LifeController life(master.live.life_base, master.live.damage, 1000);
     LiveRandom random(0);
     std::vector<std::array<int32_t, 3>> empty_j;

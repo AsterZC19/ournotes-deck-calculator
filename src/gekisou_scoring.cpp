@@ -1,5 +1,7 @@
 #include "gekisou_internal.hpp"
 
+#include <cstring>
+#include <iomanip>
 #include <numeric>
 #include <sstream>
 
@@ -209,7 +211,24 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
         }
     };
 
-    std::unordered_map<int32_t, std::vector<std::pair<double, int32_t>>> base_point_cache;
+    struct BasePointKey {
+        int32_t op = 0;
+        int32_t judgement = 0;
+        uint32_t speed_bits = 0;
+        bool operator==(const BasePointKey &o) const {
+            return op == o.op && judgement == o.judgement && speed_bits == o.speed_bits;
+        }
+    };
+    struct BasePointKeyHash {
+        size_t operator()(const BasePointKey &k) const {
+            size_t h = static_cast<size_t>(static_cast<uint32_t>(k.op));
+            h = h * 1315423911u + static_cast<size_t>(static_cast<uint32_t>(k.judgement));
+            h = h * 1315423911u + static_cast<size_t>(k.speed_bits);
+            return h;
+        }
+    };
+    std::unordered_map<BasePointKey, std::vector<std::pair<double, int32_t>>, BasePointKeyHash>
+        base_point_cache;
     std::unordered_map<size_t, std::vector<LuckNoteRec>> notes_by_frame;
     for (const auto &n : record.notes)
         notes_by_frame[n.frame].push_back(n);
@@ -374,13 +393,15 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
             };
 
             auto luck_note = [&](const LuckNoteRec &n) {
-                int32_t key = n.op * 1000 + n.judgement * 100 +
-                              static_cast<int32_t>(std::llround(n.speed * 10.0f));
+                float speed = (n.speed == 0.0f) ? 0.0f : n.speed;
+                uint32_t speed_bits = 0;
+                std::memcpy(&speed_bits, &speed, sizeof(speed_bits));
+                BasePointKey key{n.op, n.judgement, speed_bits};
                 auto it = base_point_cache.find(key);
                 if (it == base_point_cache.end()) {
                     std::vector<std::pair<double, int32_t>> pts;
                     for (const auto &[p, v] : base_points(n.op, n.judgement)) {
-                        pts.emplace_back(p, floor_to_i32(f32(f32(n.speed + 1.0f) * f32(v))));
+                        pts.emplace_back(p, floor_to_i32(f32(f32(speed + 1.0f) * f32(v))));
                     }
                     it = base_point_cache.emplace(key, std::move(pts)).first;
                 }
@@ -713,7 +734,8 @@ GekisoChart build_gekiso_chart(const EngineMaster &master, const ChartSource &so
 
 GekisoContext expected_context(const EngineMaster &master, const GekisoChart &chart,
                                const std::vector<Performer> &deck,
-                               std::unordered_map<std::string, LuckCurve> &curve_cache) {
+                               std::unordered_map<std::string, LuckCurve> &curve_cache,
+                               const MusicView *music) {
     size_t n = chart.notes.size();
     const auto &index = chart.note_id_to_index;
     std::vector<int8_t> judgement = chart.judgements;
@@ -724,10 +746,15 @@ GekisoContext expected_context(const EngineMaster &master, const GekisoChart &ch
     for (const auto &p : deck)
         reduced.push_back(gekiso_performer(p));
 
+    const int32_t music_type = music ? music->music_type : 0;
+    const std::vector<int32_t> empty_bands;
+    const std::vector<int32_t> &song_bands = music ? music->song_bands : empty_bands;
+
     LuckRecord record;
     simulate_live_span(
         master, reduced, chart.full.notes, chart.full.events,
-        {0, 1.0, chart.full.level, chart.full.converted_count, chart.music_length_ms, 1.0f},
+        {music_type, 1.0, chart.full.level, chart.full.converted_count, chart.music_length_ms, 1.0f,
+         song_bands},
         &chart.setup, 0, chart.play.frames, chart.play.dt, chart.span.first, chart.span.second,
         &record, [&](int32_t id, int32_t score_type, float note, float factor, float, float) {
             auto it = index.find(id);
@@ -738,7 +765,7 @@ GekisoContext expected_context(const EngineMaster &master, const GekisoChart &ch
             gk[i] = factor;
             note_up[i] = note;
         });
-    auto [rush, misses] = compute_luck_readers(master, reduced);
+    auto [rush, misses] = compute_luck_readers(master, reduced, music_type, song_bands);
     std::vector<int32_t> luck_ranges;
     size_t num_r = std::min<size_t>(3, chart.full.fevers.size());
     for (size_t r = 0; r < num_r && r < chart.setup.missions.size(); ++r) {
@@ -747,6 +774,7 @@ GekisoContext expected_context(const EngineMaster &master, const GekisoChart &ch
     }
 
     std::ostringstream sig;
+    sig << std::setprecision(std::numeric_limits<double>::max_digits10);
     for (const auto &a : record.actions)
         sig << a.frame << ":" << a.range << ":" << a.type << ":" << a.value << ":" << a.limit << ":"
             << a.chance << ";";
@@ -754,13 +782,21 @@ GekisoContext expected_context(const EngineMaster &master, const GekisoChart &ch
     for (const auto &m : misses)
         sig << m.value << ":" << m.chance << ";";
     sig << "|";
-    for (const auto &nt : record.notes)
-        sig << nt.frame << ":" << nt.judgement << ":" << nt.speed << ":" << nt.buff << ";";
+    for (const auto &nt : record.notes) {
+        float sp = (nt.speed == 0.0f) ? 0.0f : nt.speed;
+        uint32_t sb = 0;
+        std::memcpy(&sb, &sp, sizeof(sb));
+        sig << nt.frame << ":" << nt.range << ":" << nt.op << ":" << nt.time_ms << ":"
+            << nt.judgement << ":" << sb << ":" << nt.buff << ";";
+    }
     sig << "|";
     for (const auto &fr : record.frames) {
         for (int32_t s : fr.states)
-            sig << s;
-        sig << fr.playing << ",";
+            sig << s << ".";
+        sig << "/";
+        for (int32_t u : fr.updates)
+            sig << u << ".";
+        sig << ":" << fr.playing << ",";
     }
     std::string signature = sig.str();
     auto cit = curve_cache.find(signature);
@@ -790,9 +826,10 @@ GekisoContext expected_context(const EngineMaster &master, const GekisoChart &ch
 
 GekisoContext gekiso_context(const EngineMaster &master, const GekisoChart &chart,
                              const std::vector<Performer> &deck, const std::vector<int32_t> &seeds,
-                             std::unordered_map<std::string, LuckCurve> &curve_cache) {
+                             std::unordered_map<std::string, LuckCurve> &curve_cache,
+                             const MusicView *music) {
     if (chart.luck && seeds.empty())
-        return expected_context(master, chart, deck, curve_cache);
+        return expected_context(master, chart, deck, curve_cache, music);
     size_t n = chart.notes.size();
     const auto &index = chart.note_id_to_index;
     std::vector<int8_t> judgement = chart.judgements;
@@ -806,12 +843,17 @@ GekisoContext gekiso_context(const EngineMaster &master, const GekisoChart &char
     for (const auto &p : deck)
         reduced.push_back(gekiso_performer(p));
 
+    const int32_t music_type = music ? music->music_type : 0;
+    const std::vector<int32_t> empty_bands;
+    const std::vector<int32_t> &song_bands = music ? music->song_bands : empty_bands;
+
     for (int32_t seed : runs) {
         std::vector<float> note_up(n, 1.0f);
         std::vector<float> note_luck(n, 1.0f);
         simulate_live_span(
             master, reduced, chart.full.notes, chart.full.events,
-            {0, 1.0, chart.full.level, chart.full.converted_count, chart.music_length_ms, 1.0f},
+            {music_type, 1.0, chart.full.level, chart.full.converted_count, chart.music_length_ms,
+             1.0f, song_bands},
             &chart.setup, seed, chart.play.frames, chart.play.dt, chart.span.first,
             chart.span.second, nullptr,
             [&](int32_t id, int32_t score_type, float note, float factor, float luck_factor,
@@ -838,18 +880,53 @@ GekisoContext gekiso_context(const EngineMaster &master, const GekisoChart &char
 }
 
 SlotSkill resolve_slot_skill(const EngineMaster &master, const MemberState &member,
-                             const SnapState *snap, std::vector<std::string> *unsupported) {
+                             const SnapState *snap, std::vector<std::string> *unsupported,
+                             const MusicView *music) {
     auto cond_value = [&](const ConditionRow &row) -> int32_t {
-        // returns: 1 = true, 0 = false, 2 = "life", -1 = null
+        // returns: 1 = true, 0 = false, 2 = "life", -1 = unsupported
         switch (row.type) {
+        case 0:
+            return row.positive ? 1 : 0;
         case 5000: {
             bool m = matches_targets(master, member, row.target_ids);
             return (row.positive ? m : !m) ? 1 : 0;
         }
         case 4010:
         case 5020:
-            return row.positive ? 1 : -1;
+            return row.positive ? 1 : 0;
+        case 4012: {
+            if (!music)
+                return -1;
+            bool m = false;
+            for (int32_t id : row.target_ids) {
+                auto it = master.targets.find(id);
+                if (it != master.targets.end() && it->second.live_music_type != 0 &&
+                    it->second.live_music_type == music->music_type) {
+                    m = true;
+                    break;
+                }
+            }
+            return (row.positive ? m : !m) ? 1 : 0;
+        }
+        case 4013: {
+            if (!music)
+                return -1;
+            bool m = false;
+            for (int32_t id : row.target_ids) {
+                auto it = master.targets.find(id);
+                if (it != master.targets.end() && it->second.band_id != 0 &&
+                    std::find(music->song_bands.begin(), music->song_bands.end(),
+                              it->second.band_id) != music->song_bands.end()) {
+                    m = true;
+                    break;
+                }
+            }
+            return (row.positive ? m : !m) ? 1 : 0;
+        }
+        case 2000:
         case 2001:
+        case 2002:
+        case 2003:
             return 2;
         default:
             return -1;
@@ -869,6 +946,7 @@ SlotSkill resolve_slot_skill(const EngineMaster &master, const MemberState &memb
         const ConditionRow *life = nullptr;
         for (const auto &set : it->second) {
             bool all = true;
+            const ConditionRow *branch_life = nullptr;
             for (int32_t id : set) {
                 auto cit = master.conditions.find(id);
                 if (cit == master.conditions.end())
@@ -877,14 +955,24 @@ SlotSkill resolve_slot_skill(const EngineMaster &master, const MemberState &memb
                 if (v == -1)
                     return std::nullopt;
                 if (v == 2)
-                    life = &cit->second;
+                    branch_life = &cit->second;
                 else if (v == 0)
                     all = false;
             }
-            if (all)
+            if (all) {
+                if (!any || branch_life == nullptr)
+                    life = branch_life;
                 any = true;
+                if (branch_life == nullptr)
+                    break;
+            }
         }
         return GroupRes{any, life};
+    };
+    auto make_life_gate = [](const ConditionRow *cond) -> LifeGate {
+        if (!cond)
+            return {0, 2001, 0, true};
+        return {1, cond->type, cond->values.empty() ? 0 : cond->values[0], cond->positive};
     };
     auto judgements_of = [&](const std::vector<int32_t> &ids) {
         std::vector<int32_t> out;
@@ -909,6 +997,11 @@ SlotSkill resolve_slot_skill(const EngineMaster &master, const MemberState &memb
                                            ":" + std::to_string(row.type));
                 continue;
             }
+            if (row.cumulative_id != 0 && unsupported) {
+                unsupported->push_back("live-cumulative:" +
+                                       std::to_string(member.card.live_skill_id) + ":" +
+                                       std::to_string(row.cumulative_id));
+            }
             auto condition = group_holds(row.condition_group);
             if (!condition.has_value()) {
                 if (unsupported)
@@ -917,18 +1010,11 @@ SlotSkill resolve_slot_skill(const EngineMaster &master, const MemberState &memb
             }
             if (!condition->holds)
                 continue;
-            LifeGate gate;
-            if (condition->life) {
-                gate = {1, condition->life->values.empty() ? 0 : condition->life->values[0],
-                        condition->life->positive};
-            } else {
-                gate = {0, 0, true};
-            }
             out.effects.push_back({
                 row.type,
                 row.type == 2000 ? score_delta(row.value) : judgement_delta(row.value),
                 f32(row.seconds),
-                gate,
+                make_life_gate(condition->life),
                 row.type == 2004 ? judgements_of(row.target_ids) : std::vector<int32_t>{},
             });
         }
@@ -952,15 +1038,30 @@ SlotSkill resolve_slot_skill(const EngineMaster &master, const MemberState &memb
                         unsupported->push_back("support-condition:" + std::to_string(skill_id));
                     continue;
                 }
-                if (!enabled->holds)
+                if (!enabled->holds || !trigger->holds)
                     continue;
+                const ConditionRow *life_cond = enabled->life ? enabled->life : trigger->life;
+                LifeGate gate = make_life_gate(life_cond);
+                if (enabled->life && trigger->life && enabled->life != trigger->life &&
+                    unsupported) {
+                    unsupported->push_back("support-dual-life-gate:" + std::to_string(skill_id));
+                }
                 if (row.type == 15000) {
-                    out.extension_ms = f32(out.extension_ms + f32(row.value));
+                    if (gate.kind == 0)
+                        out.extension_ms = f32(out.extension_ms + f32(row.value));
+                    else
+                        out.gated_extensions.emplace_back(f32(row.value), gate);
                 } else if (row.type == 3001) {
-                    out.recovery += row.value;
+                    if (gate.kind == 0)
+                        out.recovery += row.value;
+                    else
+                        out.gated_recoveries.emplace_back(row.value, gate);
                 } else if (row.type == 12006) {
+                    if (out.convert.has_value() && unsupported)
+                        unsupported->push_back("support-multi-convert:" + std::to_string(skill_id));
                     out.convert = SlotConvert{judgements_of(row.target_ids),
-                                              row.limit_count > 0 ? row.limit_count : kI32Max};
+                                              row.limit_count > 0 ? row.limit_count : kI32Max,
+                                              f32(row.seconds), gate};
                 } else if (row.type != 3003) {
                     if (unsupported)
                         unsupported->push_back("support:" + std::to_string(skill_id) + ":" +
@@ -985,12 +1086,33 @@ const std::vector<std::array<int32_t, 5>> &all_orders() {
 }
 
 bool equal_slot_skill(const SlotSkill &a, const SlotSkill &b) {
+    auto eq_gate = [](const LifeGate &ga, const LifeGate &gb) {
+        if (ga.kind != gb.kind)
+            return false;
+        return ga.kind != 1 ||
+               (ga.op == gb.op && ga.value == gb.value && ga.positive == gb.positive);
+    };
     if (a.extension_ms != b.extension_ms || a.recovery != b.recovery)
         return false;
+    if (a.gated_extensions.size() != b.gated_extensions.size() ||
+        a.gated_recoveries.size() != b.gated_recoveries.size())
+        return false;
+    for (size_t i = 0; i < a.gated_extensions.size(); ++i) {
+        if (a.gated_extensions[i].first != b.gated_extensions[i].first ||
+            !eq_gate(a.gated_extensions[i].second, b.gated_extensions[i].second))
+            return false;
+    }
+    for (size_t i = 0; i < a.gated_recoveries.size(); ++i) {
+        if (a.gated_recoveries[i].first != b.gated_recoveries[i].first ||
+            !eq_gate(a.gated_recoveries[i].second, b.gated_recoveries[i].second))
+            return false;
+    }
     if (a.convert.has_value() != b.convert.has_value())
         return false;
     if (a.convert.has_value()) {
-        if (a.convert->limit != b.convert->limit || a.convert->judgements != b.convert->judgements)
+        if (a.convert->limit != b.convert->limit || a.convert->seconds != b.convert->seconds ||
+            a.convert->judgements != b.convert->judgements ||
+            !eq_gate(a.convert->gate, b.convert->gate))
             return false;
     }
     if (a.effects.size() != b.effects.size())
@@ -999,10 +1121,7 @@ bool equal_slot_skill(const SlotSkill &a, const SlotSkill &b) {
         const auto &ea = a.effects[i];
         const auto &eb = b.effects[i];
         if (ea.type != eb.type || ea.delta != eb.delta || ea.seconds != eb.seconds ||
-            ea.gate.kind != eb.gate.kind || ea.judgements != eb.judgements)
-            return false;
-        if (ea.gate.kind == 1 &&
-            (ea.gate.value != eb.gate.value || ea.gate.positive != eb.gate.positive))
+            !eq_gate(ea.gate, eb.gate) || ea.judgements != eb.judgements)
             return false;
     }
     return true;
@@ -1091,7 +1210,8 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
     bool can_use_window_deltas = (master.live.life_base > 0) && (ranges <= 3);
     if (can_use_window_deltas) {
         for (size_t slot = 0; slot < 5; ++slot) {
-            if (slots[slot].convert.has_value() || slots[slot].recovery < 0) {
+            if (slots[slot].convert.has_value() || slots[slot].recovery < 0 ||
+                !slots[slot].gated_extensions.empty() || !slots[slot].gated_recoveries.empty()) {
                 can_use_window_deltas = false;
                 break;
             }
@@ -1121,8 +1241,7 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
             int factor_count = 0;
             std::array<int, 7> channel_count{};
             for (const auto &eff : slot.effects) {
-                if (eff.gate.kind == 1 &&
-                    ((master.live.life_base >= eff.gate.value) != eff.gate.positive))
+                if (!life_gate_matches(eff.gate, master.live.life_base))
                     continue;
                 int32_t w = window_ms(eff.seconds, slot.extension_ms);
                 if (w < 0) {
@@ -1204,8 +1323,7 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
                 std::array<float, 7> channel{};
                 int32_t max_end = start;
                 for (const auto &eff : slot.effects) {
-                    if (eff.gate.kind == 1 &&
-                        ((master.live.life_base >= eff.gate.value) != eff.gate.positive))
+                    if (!life_gate_matches(eff.gate, master.live.life_base))
                         continue;
                     int32_t end = start + window_ms(eff.seconds, slot.extension_ms);
                     max_end = std::max(max_end, end);
@@ -1305,10 +1423,15 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
                     int32_t start = event_times[ev];
                     expire(start);
                     const auto &slot = slots[order[ev]];
+                    float ext_ms = slot.extension_ms;
+                    for (const auto &[ms, gate] : slot.gated_extensions) {
+                        if (life_gate_matches(gate, life))
+                            ext_ms = f32(ext_ms + ms);
+                    }
                     for (const auto &eff : slot.effects) {
-                        if (eff.gate.kind == 1 && ((life >= eff.gate.value) != eff.gate.positive))
+                        if (!life_gate_matches(eff.gate, life))
                             continue;
-                        int32_t end = start + window_ms(eff.seconds, slot.extension_ms);
+                        int32_t end = start + window_ms(eff.seconds, ext_ms);
                         float diff = f32(static_cast<double>(eff.delta) / 100000.0);
                         if (eff.type == 2000) {
                             factor = f32(factor + diff);
@@ -1320,11 +1443,18 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
                             }
                         }
                     }
-                    if (slot.recovery)
-                        life = std::min(master.live.life_base, life + slot.recovery);
-                    if (slot.convert.has_value()) {
-                        float sec = slot.effects.empty() ? 5.0f : slot.effects[0].seconds;
-                        convert = ActiveConv{start + window_ms(sec, slot.extension_ms),
+                    int32_t rec = slot.recovery;
+                    for (const auto &[val, gate] : slot.gated_recoveries) {
+                        if (life_gate_matches(gate, life))
+                            rec += val;
+                    }
+                    if (rec)
+                        life = std::max(0, std::min(master.live.life_base, life + rec));
+                    if (slot.convert.has_value() && life_gate_matches(slot.convert->gate, life)) {
+                        float sec = slot.convert->seconds > 0.0f
+                                        ? slot.convert->seconds
+                                        : (slot.effects.empty() ? 5.0f : slot.effects[0].seconds);
+                        convert = ActiveConv{start + window_ms(sec, ext_ms),
                                              slot.convert->judgements, slot.convert->limit};
                     }
                     ++cursor;

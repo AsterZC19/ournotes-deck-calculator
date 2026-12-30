@@ -136,41 +136,47 @@ int64_t cumulative_count(const EngineMaster &master, int32_t id,
 }
 
 bool condition_holds(const EngineMaster &master, int32_t group_id,
-                     const std::vector<MemberState> &members, const MusicView *music) {
+                     const std::vector<MemberState> &members, const MusicView *music,
+                     const MemberState *target_member = nullptr) {
     if (group_id <= 0)
         return true;
     auto git = master.condition_sets.find(group_id);
     if (git == master.condition_sets.end())
+        return false;
+    if (git->second.empty())
         return true;
     auto any = [&](const MemberState &member, const std::vector<int32_t> &targets) {
         return matches_targets(master, member, targets);
     };
     for (const auto &set : git->second) {
+        bool set_ok = true;
         for (int32_t id : set) {
             auto cit = master.conditions.find(id);
-            if (cit == master.conditions.end())
-                continue;
+            if (cit == master.conditions.end()) {
+                set_ok = false;
+                break;
+            }
             const ConditionRow &condition = cit->second;
-            if (condition.type == 0 || condition.target_ids.empty())
-                continue;
-            bool holds = true;
-            if (condition.type == 3000) {
-                holds = false;
+            bool holds = false;
+            if (condition.type == 0) {
+                holds = true;
+            } else if (condition.type == 3000) {
                 for (const auto &member : members)
                     if (any(member, condition.target_ids)) {
                         holds = true;
                         break;
                     }
             } else if (condition.type == 3001) {
-                holds = true;
+                holds = !members.empty();
                 for (const auto &member : members)
                     if (!any(member, condition.target_ids)) {
                         holds = false;
                         break;
                     }
             } else if (condition.type == 4012) {
-                holds = false;
-                if (music) {
+                if (condition.target_ids.empty()) {
+                    holds = true;
+                } else if (music) {
                     for (int32_t target : condition.target_ids) {
                         auto tit = master.targets.find(target);
                         if (tit != master.targets.end() && tit->second.live_music_type != 0 &&
@@ -180,12 +186,30 @@ bool condition_holds(const EngineMaster &master, int32_t group_id,
                         }
                     }
                 }
+            } else if (condition.type == 4013) {
+                if (music) {
+                    for (int32_t target : condition.target_ids) {
+                        auto tit = master.targets.find(target);
+                        if (tit != master.targets.end() && tit->second.band_id != 0 &&
+                            std::find(music->song_bands.begin(), music->song_bands.end(),
+                                      tit->second.band_id) != music->song_bands.end()) {
+                            holds = true;
+                            break;
+                        }
+                    }
+                }
+            } else if (condition.type == 5000) {
+                holds = target_member != nullptr && any(*target_member, condition.target_ids);
             }
-            if (!holds)
-                return false;
+            if (!(condition.positive ? holds : !holds)) {
+                set_ok = false;
+                break;
+            }
         }
+        if (set_ok)
+            return true;
     }
-    return true;
+    return false;
 }
 
 LeaderProfile leader_profile(const EngineMaster &master, const MemberState &leader) {
@@ -210,16 +234,18 @@ std::vector<BP3> leader_percents(const EngineMaster &master, const LeaderProfile
                                  const MusicView *music) {
     std::vector<BP3> out(members.size(), BP3{0, 0, 0});
     for (const auto &effect : profile.effects) {
-        if (!condition_holds(master, effect.condition_group, members, music))
-            continue;
         int64_t value =
             (is_cumulative_type(effect.type) || effect.cumulative_id > 0)
                 ? wrap_mul(effect.value, static_cast<int32_t>(cumulative_count(
                                              master, effect.cumulative_id, members, leader)))
                 : effect.value;
+        if (effect.max_value > 0 && value > effect.max_value)
+            value = effect.max_value;
         for (size_t i = 0; i < members.size(); ++i) {
             if (!effect.target_ids.empty() &&
                 !matches_targets(master, members[i], effect.target_ids))
+                continue;
+            if (!condition_holds(master, effect.condition_group, members, music, &members[i]))
                 continue;
             accumulate_pct(effect.type, value, out[i]);
         }
@@ -602,20 +628,67 @@ SearchOutput search_teams(const SearchInput &input) {
             leaders.push_back(i);
     }
 
-    // Rank leaders by estimated team power (including leader skill bonus) rather than raw self
-    // power.
+    // Rank leaders by estimated team power (including leader skill bonus), respecting
+    // required_members and probing band/type/distinct-band/distinct-type/target synergy teams.
+    auto leader_target_match = [&](const MemberState &lm, const MemberState &cand) -> bool {
+        if (use_pre_power) {
+            auto cmit = input.pre_power->cat_members.find(lm.card.id);
+            int32_t lsid = (cmit != input.pre_power->cat_members.end() &&
+                            cmit->second.leader_skill.has_value())
+                               ? *cmit->second.leader_skill
+                               : lm.card.leader_skill_id;
+            auto lsit = input.pre_power->leader_skills.find(lsid);
+            if (lsit == input.pre_power->leader_skills.end())
+                return false;
+            int32_t lv = lm.leader_skill_level > 0 ? lm.leader_skill_level : 5;
+            for (const auto &eff : lsit->second) {
+                if (eff.level != 0 && eff.level != lv)
+                    continue;
+                if (!eff.targets.empty() && input.pre_power->match_cat_targets(cand, eff.targets))
+                    return true;
+                if (!eff.cumulative_targets.empty() &&
+                    input.pre_power->match_cat_targets(cand, eff.cumulative_targets))
+                    return true;
+            }
+            return false;
+        }
+        LeaderProfile prof = leader_profile(master, lm);
+        for (const auto &eff : prof.effects) {
+            if (!eff.target_ids.empty() && matches_targets(master, cand, eff.target_ids))
+                return true;
+        }
+        return false;
+    };
     std::vector<double> leader_score(static_cast<size_t>(n), 0.0);
     for (int l : leaders) {
         const MemberState &lm = members[static_cast<size_t>(l)];
         double est =
             fixed_member_power[static_cast<size_t>(l)] + best[static_cast<size_t>(l)].power;
-        // Probe with top 4 distinct-character teammates matching leader's band/type or raw power.
+        std::vector<int> req_mates;
+        std::unordered_set<int32_t> req_chars;
+        req_chars.insert(lm.card.character_id);
+        bool req_ok = true;
+        for (int req : constraints.required_members) {
+            if (req == l || req < 0 || req >= n)
+                continue;
+            int32_t ch = members[static_cast<size_t>(req)].card.character_id;
+            if (!req_chars.insert(ch).second) {
+                req_ok = false;
+                break;
+            }
+            req_mates.push_back(req);
+        }
+        if (!req_ok || req_mates.size() > 4) {
+            leader_score[static_cast<size_t>(l)] = est;
+            continue;
+        }
+        const size_t need = 4 - req_mates.size();
         std::map<int32_t, int> best_by_char;
         for (int m = 0; m < n; ++m) {
             if (m == l || excluded_member[static_cast<size_t>(m)])
                 continue;
             const int32_t ch = members[static_cast<size_t>(m)].card.character_id;
-            if (ch == lm.card.character_id)
+            if (req_chars.count(ch))
                 continue;
             const double pm =
                 fixed_member_power[static_cast<size_t>(m)] + best[static_cast<size_t>(m)].power;
@@ -633,7 +706,7 @@ SearchOutput search_teams(const SearchInput &input) {
         mates.reserve(best_by_char.size());
         for (const auto &[_, m] : best_by_char)
             mates.push_back(m);
-        auto score_probe = [&](std::vector<int> probe_idx) -> double {
+        auto score_probe = [&](const std::vector<int> &probe_idx) -> double {
             if (probe_idx.size() < 5)
                 return est;
             std::vector<MemberState> states;
@@ -658,28 +731,65 @@ SearchOutput search_teams(const SearchInput &input) {
             }
             return tot;
         };
-        if (mates.size() >= 4) {
+        auto try_probe = [&](const std::vector<int> &pool) {
+            std::vector<int> probe{l};
+            probe.insert(probe.end(), req_mates.begin(), req_mates.end());
+            for (size_t i = 0; i < need && i < pool.size(); ++i)
+                probe.push_back(pool[i]);
+            if (probe.size() == 5)
+                est = std::max(est, score_probe(probe));
+        };
+        if (mates.size() >= need) {
             std::sort(mates.begin(), mates.end(), [&](int a, int b) {
                 return fixed_member_power[static_cast<size_t>(a)] +
                            best[static_cast<size_t>(a)].power >
                        fixed_member_power[static_cast<size_t>(b)] +
                            best[static_cast<size_t>(b)].power;
             });
-            est = std::max(est, score_probe({l, mates[0], mates[1], mates[2], mates[3]}));
-            // Also try same-band and same-card-type probes for band/attribute/cumulative leaders.
-            std::vector<int> same_band, same_type;
-            for (int m : mates) {
-                if (members[static_cast<size_t>(m)].card.band_id == lm.card.band_id)
-                    same_band.push_back(m);
-                if (members[static_cast<size_t>(m)].card.card_type == lm.card.card_type)
-                    same_type.push_back(m);
+            try_probe(mates);
+            std::vector<int> same_band, same_type, target_match, diff_band, diff_type;
+            std::unordered_set<int32_t> seen_bands{lm.card.band_id};
+            std::unordered_set<int32_t> seen_types{lm.card.card_type};
+            for (int rm : req_mates) {
+                seen_bands.insert(members[static_cast<size_t>(rm)].card.band_id);
+                seen_types.insert(members[static_cast<size_t>(rm)].card.card_type);
             }
-            if (same_band.size() >= 4)
-                est = std::max(
-                    est, score_probe({l, same_band[0], same_band[1], same_band[2], same_band[3]}));
-            if (same_type.size() >= 4)
-                est = std::max(
-                    est, score_probe({l, same_type[0], same_type[1], same_type[2], same_type[3]}));
+            for (int m : mates) {
+                const auto &mc = members[static_cast<size_t>(m)];
+                if (mc.card.band_id == lm.card.band_id)
+                    same_band.push_back(m);
+                if (mc.card.card_type == lm.card.card_type)
+                    same_type.push_back(m);
+                if (leader_target_match(lm, mc))
+                    target_match.push_back(m);
+                if (seen_bands.insert(mc.card.band_id).second)
+                    diff_band.push_back(m);
+                if (seen_types.insert(mc.card.card_type).second)
+                    diff_type.push_back(m);
+            }
+            if (same_band.size() >= need)
+                try_probe(same_band);
+            if (same_type.size() >= need)
+                try_probe(same_type);
+            if (target_match.size() >= need)
+                try_probe(target_match);
+            auto fill_pool = [&](std::vector<int> &pref) {
+                if (pref.size() >= need)
+                    try_probe(pref);
+                else {
+                    for (int m : mates) {
+                        if (std::find(pref.begin(), pref.end(), m) == pref.end())
+                            pref.push_back(m);
+                        if (pref.size() >= need)
+                            break;
+                    }
+                    try_probe(pref);
+                }
+            };
+            if (!diff_band.empty())
+                fill_pool(diff_band);
+            if (!diff_type.empty())
+                fill_pool(diff_type);
         }
         leader_score[static_cast<size_t>(l)] = est;
     }
@@ -714,6 +824,7 @@ SearchOutput search_teams(const SearchInput &input) {
         if (timed_out)
             break;
         if (expired()) {
+            unexplored = std::numeric_limits<double>::infinity();
             request_stop();
             break;
         }
@@ -794,6 +905,7 @@ SearchOutput search_teams(const SearchInput &input) {
                 team.members = team_members;
                 team.snaps.assign(5, -1);
                 if (expired()) {
+                    unexplored = std::numeric_limits<double>::infinity();
                     request_stop();
                     return;
                 }
@@ -819,6 +931,14 @@ SearchOutput search_teams(const SearchInput &input) {
                         base_power[slot] = static_cast<double>(base.fixed_points) +
                                            static_cast<double>(leader_points(base, percents[slot]));
                     }
+                }
+                if (input.member_upper_bound) {
+                    double max_team_power = 0.0;
+                    for (size_t slot = 0; slot < team_members.size(); ++slot)
+                        max_team_power +=
+                            base_power[slot] + best[static_cast<size_t>(team_members[slot])].power;
+                    if (input.member_upper_bound(team_members, max_team_power) < limit())
+                        return;
                 }
 
                 std::vector<char> used(static_cast<size_t>(std::max(s, 1)), 0);
@@ -1068,6 +1188,7 @@ SearchOutput search_teams(const SearchInput &input) {
                             return;
                         ++output.stats.snap_nodes;
                         if ((output.stats.snap_nodes & 63) == 0 && expired()) {
+                            unexplored = std::numeric_limits<double>::infinity();
                             request_stop();
                             return;
                         }
@@ -1075,11 +1196,15 @@ SearchOutput search_teams(const SearchInput &input) {
                             double matched_power = 0.0;
                             if (!match_class_tuple(cls_idx, matched_snaps, matched_power))
                                 return;
+                            if (input.member_upper_bound &&
+                                input.member_upper_bound(team_members, matched_power) < limit())
+                                return;
                             Totals totals{matched_power, 0.0, 0.0, member_total_bonus};
                             if (input.bound && input.bound(totals) < limit())
                                 return;
                             ++output.stats.candidates;
                             if (expired()) {
+                                unexplored = std::numeric_limits<double>::infinity();
                                 request_stop();
                                 return;
                             }
@@ -1123,6 +1248,7 @@ SearchOutput search_teams(const SearchInput &input) {
                             return;
                         ++output.stats.snap_nodes;
                         if ((output.stats.snap_nodes & 1023) == 0 && expired()) {
+                            unexplored = std::numeric_limits<double>::infinity();
                             request_stop();
                             return;
                         }
@@ -1191,6 +1317,7 @@ SearchOutput search_teams(const SearchInput &input) {
                 return;
             }
             if (expired()) {
+                unexplored = std::numeric_limits<double>::infinity();
                 request_stop();
                 return;
             }
@@ -1209,8 +1336,12 @@ SearchOutput search_teams(const SearchInput &input) {
 
     output.proven = !timed_out;
     if (timed_out) {
-        output.bound = std::max(unexplored, output.hits.empty() ? 0.0 : output.hits[0].key);
-        output.has_bound = true;
+        if (std::isfinite(unexplored)) {
+            output.bound = unexplored;
+            output.has_bound = true;
+        } else {
+            output.has_bound = false;
+        }
     }
     output.stats.elapsed_ms =
         std::chrono::duration<double, std::milli>(clock::now() - started).count();
@@ -1312,13 +1443,34 @@ WarmStartResult run_gekisou_warm_start(
     std::vector<double> snap_power(static_cast<size_t>(n * width), 0.0);
     std::vector<double> best_snap_power(static_cast<size_t>(n), 0.0);
     std::vector<double> skill_proxy(static_cast<size_t>(n), 0.0);
-    auto slot_skill_proxy = [](const SlotSkill &sk) -> double {
+    std::array<double, 7> judge_share{};
+    if (!chart.judgements.empty()) {
+        for (int8_t j : chart.judgements)
+            if (j >= 0 && j < 7)
+                judge_share[static_cast<size_t>(j)] += 1.0;
+        const double inv = 1.0 / static_cast<double>(chart.judgements.size());
+        for (double &v : judge_share)
+            v *= inv;
+    }
+    auto slot_skill_proxy = [&](const SlotSkill &sk) -> double {
         double v = 0.0;
-        for (const auto &eff : sk.effects)
-            if (eff.delta > 0 && eff.seconds > 0.0f)
-                v += static_cast<double>(eff.delta) *
+        for (const auto &eff : sk.effects) {
+            if (eff.delta <= 0 || eff.seconds <= 0.0f)
+                continue;
+            if (eff.gate.kind == 1 && !life_gate_matches(eff.gate, master.live.life_base))
+                continue;
+            double weight = 1.0;
+            if (eff.type == 2004) {
+                weight = 0.0;
+                for (int32_t j : eff.judgements)
+                    if (j >= 0 && j < 7)
+                        weight += judge_share[static_cast<size_t>(j)];
+            }
+            if (weight > 0.0)
+                v += static_cast<double>(eff.delta) * weight *
                      (static_cast<double>(eff.seconds) +
                       static_cast<double>(sk.extension_ms) / 1000.0);
+        }
         return v;
     };
 
@@ -1701,16 +1853,65 @@ WarmStartResult run_gekisou_warm_start(
     if (leaders.empty())
         return out;
 
-    // Score leaders via multi-probe power estimate.
+    auto leader_target_match = [&](const MemberState &lm, const MemberState &cand) -> bool {
+        if (use_pre) {
+            auto cmit = pre_power.cat_members.find(lm.card.id);
+            int32_t lsid =
+                (cmit != pre_power.cat_members.end() && cmit->second.leader_skill.has_value())
+                    ? *cmit->second.leader_skill
+                    : lm.card.leader_skill_id;
+            auto lsit = pre_power.leader_skills.find(lsid);
+            if (lsit == pre_power.leader_skills.end())
+                return false;
+            int32_t lv = lm.leader_skill_level > 0 ? lm.leader_skill_level : 5;
+            for (const auto &eff : lsit->second) {
+                if (eff.level != 0 && eff.level != lv)
+                    continue;
+                if (!eff.targets.empty() && pre_power.match_cat_targets(cand, eff.targets))
+                    return true;
+                if (!eff.cumulative_targets.empty() &&
+                    pre_power.match_cat_targets(cand, eff.cumulative_targets))
+                    return true;
+            }
+            return false;
+        }
+        LeaderProfile prof = leader_profile(master, lm);
+        for (const auto &eff : prof.effects) {
+            if (!eff.target_ids.empty() && matches_targets(master, cand, eff.target_ids))
+                return true;
+        }
+        return false;
+    };
+
+    // Score leaders via multi-probe power estimate respecting required_members and
+    // band/type/distinct-band/distinct-type/target synergy teams.
     std::vector<double> lscore(static_cast<size_t>(n), 0.0);
     for (int l : leaders) {
         const MemberState &lm = members[static_cast<size_t>(l)];
+        double est = fixed_power[static_cast<size_t>(l)] + best_snap_power[static_cast<size_t>(l)];
+        std::vector<int> req_mates;
+        std::unordered_set<int32_t> req_chars{lm.card.character_id};
+        bool req_ok = true;
+        for (int req : req_member_list) {
+            if (req == l)
+                continue;
+            if (!req_chars.insert(members[static_cast<size_t>(req)].card.character_id).second) {
+                req_ok = false;
+                break;
+            }
+            req_mates.push_back(req);
+        }
+        if (!req_ok || req_mates.size() > 4) {
+            lscore[static_cast<size_t>(l)] = est;
+            continue;
+        }
+        const size_t need = 4 - req_mates.size();
         std::map<int32_t, int> best_by_char;
         for (int m = 0; m < n; ++m) {
             if (m == l || excluded_member[static_cast<size_t>(m)])
                 continue;
             const int32_t ch = members[static_cast<size_t>(m)].card.character_id;
-            if (ch == lm.card.character_id)
+            if (req_chars.count(ch))
                 continue;
             const double pm =
                 fixed_power[static_cast<size_t>(m)] + best_snap_power[static_cast<size_t>(m)];
@@ -1727,27 +1928,66 @@ WarmStartResult run_gekisou_warm_start(
             return fixed_power[static_cast<size_t>(a)] + best_snap_power[static_cast<size_t>(a)] >
                    fixed_power[static_cast<size_t>(b)] + best_snap_power[static_cast<size_t>(b)];
         });
-        double est = fixed_power[static_cast<size_t>(l)] + best_snap_power[static_cast<size_t>(l)];
-        auto probe = [&](std::array<int, 5> tm) -> double {
+        auto probe = [&](const std::array<int, 5> &tm) -> double {
             auto bp = compute_base_powers(tm);
             double sum = 0.0;
             for (size_t sl = 0; sl < 5; ++sl)
                 sum += bp[sl] + best_snap_power[static_cast<size_t>(tm[sl])];
             return sum;
         };
-        if (mates.size() >= 4) {
-            est = std::max(est, probe({l, mates[0], mates[1], mates[2], mates[3]}));
-            std::vector<int> sb, st;
-            for (int m : mates) {
-                if (members[static_cast<size_t>(m)].card.band_id == lm.card.band_id)
-                    sb.push_back(m);
-                if (members[static_cast<size_t>(m)].card.card_type == lm.card.card_type)
-                    st.push_back(m);
+        auto try_probe = [&](const std::vector<int> &pool) {
+            std::array<int, 5> tm{};
+            size_t pos = 0;
+            tm[pos++] = l;
+            for (int rm : req_mates)
+                tm[pos++] = rm;
+            for (size_t i = 0; i < pool.size() && pos < 5; ++i)
+                tm[pos++] = pool[i];
+            if (pos == 5)
+                est = std::max(est, probe(tm));
+        };
+        if (mates.size() >= need) {
+            try_probe(mates);
+            std::vector<int> sb, st, tm_match, db, dt;
+            std::unordered_set<int32_t> seen_bands{lm.card.band_id};
+            std::unordered_set<int32_t> seen_types{lm.card.card_type};
+            for (int rm : req_mates) {
+                seen_bands.insert(members[static_cast<size_t>(rm)].card.band_id);
+                seen_types.insert(members[static_cast<size_t>(rm)].card.card_type);
             }
-            if (sb.size() >= 4)
-                est = std::max(est, probe({l, sb[0], sb[1], sb[2], sb[3]}));
-            if (st.size() >= 4)
-                est = std::max(est, probe({l, st[0], st[1], st[2], st[3]}));
+            for (int m : mates) {
+                const auto &mc = members[static_cast<size_t>(m)];
+                if (mc.card.band_id == lm.card.band_id)
+                    sb.push_back(m);
+                if (mc.card.card_type == lm.card.card_type)
+                    st.push_back(m);
+                if (leader_target_match(lm, mc))
+                    tm_match.push_back(m);
+                if (seen_bands.insert(mc.card.band_id).second)
+                    db.push_back(m);
+                if (seen_types.insert(mc.card.card_type).second)
+                    dt.push_back(m);
+            }
+            if (sb.size() >= need)
+                try_probe(sb);
+            if (st.size() >= need)
+                try_probe(st);
+            if (tm_match.size() >= need)
+                try_probe(tm_match);
+            auto fill_pool = [&](std::vector<int> &pref) {
+                for (int m : mates) {
+                    if (pref.size() >= need)
+                        break;
+                    if (std::find(pref.begin(), pref.end(), m) == pref.end())
+                        pref.push_back(m);
+                }
+                if (pref.size() >= need)
+                    try_probe(pref);
+            };
+            if (!db.empty())
+                fill_pool(db);
+            if (!dt.empty())
+                fill_pool(dt);
         }
         lscore[static_cast<size_t>(l)] = est;
     }
@@ -1795,6 +2035,8 @@ WarmStartResult run_gekisou_warm_start(
                 v += 1e7;
             else if (strategy == 4)
                 v += skill_proxy[static_cast<size_t>(m)] * 0.05;
+            else if (strategy == 7 && leader_target_match(lm, mc))
+                v += 1e7;
             return v;
         };
         std::sort(pool.begin(), pool.end(), [&](int a, int b) {
@@ -1804,6 +2046,26 @@ WarmStartResult run_gekisou_warm_start(
                 return va > vb;
             return a < b;
         });
+        if (strategy == 5 || strategy == 6) {
+            std::unordered_set<int32_t> seen_attr;
+            for (int p : picked) {
+                const auto &pc = members[static_cast<size_t>(p)].card;
+                seen_attr.insert(strategy == 5 ? pc.band_id : pc.card_type);
+            }
+            for (int m : pool) {
+                if (picked.size() == 5)
+                    break;
+                const auto &mc = members[static_cast<size_t>(m)].card;
+                int32_t ch = mc.character_id;
+                if (used_chars.count(ch))
+                    continue;
+                int32_t attr = (strategy == 5) ? mc.band_id : mc.card_type;
+                if (seen_attr.insert(attr).second) {
+                    used_chars.insert(ch);
+                    picked.push_back(m);
+                }
+            }
+        }
         for (int m : pool) {
             if (picked.size() == 5)
                 break;
@@ -1832,10 +2094,10 @@ WarmStartResult run_gekisou_warm_start(
                        std::chrono::duration<double, std::milli>(std::max(1.0, budget_ms * 0.45)));
 
     // Phase 1: fast breadth across top leaders x strategies (1 eval each) to populate Top-K sets.
-    const size_t max_seed_leaders = std::min<size_t>(leaders.size(), 20);
+    const size_t max_seed_leaders = std::min<size_t>(leaders.size(), 32);
     for (size_t li = 0; li < max_seed_leaders && clock::now() < phase1_deadline; ++li) {
         const int l = leaders[li];
-        for (int strat = 0; strat < 5 && clock::now() < phase1_deadline; ++strat) {
+        for (int strat = 0; strat < 8 && clock::now() < phase1_deadline; ++strat) {
             std::array<int, 5> tm{};
             if (!build_greedy_team(l, strat, tm))
                 continue;
@@ -1869,9 +2131,10 @@ WarmStartResult run_gekisou_warm_start(
         std::array<int, 5> cur_tm{};
         for (size_t i = 0; i < 5; ++i)
             cur_tm[i] = seed_team.members[i];
+        const std::string seed_sk = team_set_key(seed_team, members);
         double best_k = -std::numeric_limits<double>::infinity();
         for (const auto &h : out.hits) {
-            if (h.team.members == seed_team.members) {
+            if (h.set_key == seed_sk) {
                 best_k = h.key;
                 break;
             }
@@ -1993,8 +2256,10 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                               ? 1
                               : 0;
         for (size_t j = 0; j < s; ++j)
-            slot_skill_table[i * width + j] = resolve_slot_skill(master, members[i], &snaps[j]);
-        slot_skill_table[i * width + s] = resolve_slot_skill(master, members[i], nullptr);
+            slot_skill_table[i * width + j] =
+                resolve_slot_skill(master, members[i], &snaps[j], nullptr, music);
+        slot_skill_table[i * width + s] =
+            resolve_slot_skill(master, members[i], nullptr, nullptr, music);
     }
 
     std::vector<int> snap_gk_sup_id(width, 0);
@@ -2011,8 +2276,11 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
             size_t found = 0;
             while (found < gk_sup_sigs.size() && gk_sup_sigs[found] != sig)
                 ++found;
-            if (found == gk_sup_sigs.size())
+            if (found == gk_sup_sigs.size()) {
+                if (gk_sup_sigs.size() >= 4095)
+                    throw SpecError("激奏应援技能签名种类超过 4095 上限");
                 gk_sup_sigs.push_back(sig);
+            }
             snap_gk_sup_id[j] = static_cast<int>(found + 1);
         }
     }
@@ -2088,7 +2356,8 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                     deck.push_back(make_performer(master, member, snap));
                 }
                 team_ctx_cache->emplace_back(
-                    gk_sup_key, gekiso_context(master, chart, deck, seeds, *local_curve_cache));
+                    gk_sup_key,
+                    gekiso_context(master, chart, deck, seeds, *local_curve_cache, music));
                 ctx_ptr = &team_ctx_cache->back().second;
             }
 
@@ -2140,6 +2409,215 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
         exact_time_limit_ms = std::max(1.0, time_limit_ms - spent_ms);
     }
 
+    // Build a sound upper bound for member-set and snapshot-class-tuple B&B pruning.
+    // Falls back to +inf (no pruning) if any pool skill effect cannot be statically bounded.
+    std::function<double(const std::vector<int> &, double)> member_ub_fn;
+    {
+        bool bound_ok = (master.live.life_base > 0) && (master.live.life_onus <= 1.0f) &&
+                        (chart.full.converted_count > 0) && (chart.full.events.size() <= 5);
+        auto group_has_cond = [&](int32_t group, int32_t type) -> bool {
+            auto git = master.condition_sets.find(group);
+            if (git == master.condition_sets.end())
+                return false;
+            for (const auto &row : git->second)
+                for (int32_t cid : row)
+                    if (auto cit = master.conditions.find(cid);
+                        cit != master.conditions.end() && cit->second.type == type)
+                        return true;
+            return false;
+        };
+        auto effect_upper = [&](const SkillEffectRow &eff, bool is_gk_sup, double &out_note,
+                                double &out_combo) -> bool {
+            if (eff.value <= 0)
+                return true;
+            const int32_t t = eff.type;
+            if (t != 2000 && t != 2001 && t != 2002 && t != 2003 && t != 2004)
+                return true;
+            double v = static_cast<double>(eff.value) / 10000.0;
+            if (t == 2001 || t == 2003) {
+                if (eff.max_value > 0) {
+                    v = static_cast<double>(eff.max_value) / 10000.0;
+                } else if (eff.cumulative_id > 0) {
+                    auto cit = master.cumulative.find(eff.cumulative_id);
+                    if (cit == master.cumulative.end())
+                        return false;
+                    const auto &cr = cit->second;
+                    int64_t cap = cr.cap > 0 ? cr.cap : 0;
+                    if (cap == 0) {
+                        if (cr.type >= 3000 && cr.type <= 3005)
+                            cap = 5;
+                        else
+                            return false;
+                    }
+                    v = static_cast<double>(eff.value) * static_cast<double>(cap) / 10000.0;
+                }
+                if (t == 2003)
+                    out_combo += v;
+                else
+                    out_note += v;
+                return true;
+            }
+            if (t == 2000 && is_gk_sup && group_has_cond(eff.trigger_group, 7021)) {
+                out_note += v;
+                return true;
+            }
+            if (eff.execute_limit > 0) {
+                out_note += v * static_cast<double>(eff.execute_limit);
+                return true;
+            }
+            return false;
+        };
+        std::vector<double> mem_gk_note(n, 0.0), mem_gk_combo(n, 0.0);
+        std::vector<double> snap_gk_note(s, 0.0), snap_gk_combo(s, 0.0);
+        for (size_t i = 0; i < n && bound_ok; ++i) {
+            int32_t sid = members[i].card.gekiso_skill_id;
+            if (!sid)
+                continue;
+            auto it = master.gekiso_skills.find(sid);
+            if (it == master.gekiso_skills.end())
+                continue;
+            for (const auto &eff : it->second.effects) {
+                if (eff.level != members[i].growth.gekiso_skill_level)
+                    continue;
+                if (!effect_upper(eff, false, mem_gk_note[i], mem_gk_combo[i])) {
+                    bound_ok = false;
+                    break;
+                }
+            }
+        }
+        for (size_t j = 0; j < s && bound_ok; ++j) {
+            for (size_t sl = 0; sl < 2 && bound_ok; ++sl) {
+                int32_t sid = snaps[j].card.gekiso_support_skill_ids[sl];
+                if (!sid)
+                    continue;
+                auto it = master.gekiso_support_skills.find(sid);
+                if (it == master.gekiso_support_skills.end())
+                    continue;
+                int32_t lv = snaps[j].gekiso_skill_levels[sl];
+                for (const auto &eff : it->second.effects) {
+                    if (eff.level != lv)
+                        continue;
+                    if (!effect_upper(eff, true, snap_gk_note[j], snap_gk_combo[j])) {
+                        bound_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (bound_ok) {
+            double max_gk_note = 0.0, max_gk_combo = 0.0;
+            auto top5_sum = [](std::vector<double> vals) {
+                std::sort(vals.begin(), vals.end(), std::greater<double>());
+                double sum = 0.0;
+                for (size_t i = 0; i < 5 && i < vals.size(); ++i)
+                    sum += vals[i];
+                return sum;
+            };
+            max_gk_note = top5_sum(mem_gk_note) + top5_sum(snap_gk_note);
+            max_gk_combo = top5_sum(mem_gk_combo) + top5_sum(snap_gk_combo);
+            const double max_note_up = 1.0 + max_gk_note;
+            const double max_gk_mult = 1.0 + max_gk_combo;
+            const double max_luck =
+                chart.luck
+                    ? static_cast<double>(std::min(100 + master.live.gekiso.rush_percent, 200)) /
+                          100.0
+                    : 1.0;
+
+            bool any_convert = false;
+            for (size_t idx = 0; idx < n * width; ++idx)
+                if (slot_skill_table[idx].convert.has_value())
+                    any_convert = true;
+            bool has_miss = false;
+            for (int8_t j : chart.judgements)
+                if (j <= 2)
+                    has_miss = true;
+            float max_cf = 1.0f;
+            if (auto it = master.live.combo.find(0); it != master.live.combo.end())
+                for (const auto &[_, cum] : it->second)
+                    max_cf = std::max(max_cf, f32(std::min(cum, 1.0f) + 1.0f));
+
+            const size_t num_notes = chart.notes.size();
+            std::vector<double> pref_w(num_notes + 1, 0.0);
+            for (size_t i = 0; i < num_notes; ++i) {
+                int8_t j = chart.judgements[i];
+                float jf = chart.judge_frac[j];
+                if (any_convert)
+                    jf = std::max(jf, chart.judge_frac[5]);
+                float cf = (any_convert && has_miss) ? max_cf : chart.combo_factor[i];
+                double r_mult = 1.0;
+                int8_t r = chart.range_of[i];
+                if (r >= 0 && static_cast<size_t>(r) < chart.range_percent.size())
+                    r_mult =
+                        1.0 + std::max(0.0, static_cast<double>(chart.range_percent[r]) / 100.0);
+                const double w = static_cast<double>(chart.note_frac[i]) * static_cast<double>(jf) *
+                                 static_cast<double>(cf) * max_gk_mult * max_luck * r_mult;
+                pref_w[i + 1] = pref_w[i] + w;
+            }
+            const double base_weight = pref_w[num_notes];
+
+            std::vector<int32_t> ev_times;
+            for (const auto &[_, tm] : chart.full.events)
+                ev_times.push_back(tm);
+
+            std::vector<double> mem_live_coeff(n, 0.0);
+            for (size_t i = 0; i < n; ++i) {
+                double max_add = 0.0;
+                int32_t max_dur = 0;
+                for (size_t col = 0; col < width; ++col) {
+                    const auto &sk = slot_skill_table[i * width + col];
+                    float ext = sk.extension_ms;
+                    for (const auto &[ms, _] : sk.gated_extensions)
+                        if (ms > 0.0f)
+                            ext = f32(ext + ms);
+                    double add = 0.0;
+                    for (const auto &eff : sk.effects) {
+                        if (eff.delta <= 0)
+                            continue;
+                        add += static_cast<double>(eff.delta) / 100000.0;
+                        int32_t w = window_ms(eff.seconds, ext);
+                        if (w > max_dur)
+                            max_dur = w;
+                    }
+                    if (add > max_add)
+                        max_add = add;
+                }
+                double max_win_w = 0.0;
+                if (max_add > 0.0 && max_dur > 0) {
+                    for (int32_t start : ev_times) {
+                        const size_t lo = static_cast<size_t>(
+                            std::lower_bound(chart.times.begin(), chart.times.end(), start) -
+                            chart.times.begin());
+                        const int64_t end =
+                            std::min<int64_t>(static_cast<int64_t>(start) + max_dur, kI32Max);
+                        const size_t hi = static_cast<size_t>(
+                            std::lower_bound(chart.times.begin() + static_cast<ptrdiff_t>(lo),
+                                             chart.times.end(), static_cast<int32_t>(end)) -
+                            chart.times.begin());
+                        max_win_w = std::max(max_win_w, pref_w[hi] - pref_w[lo]);
+                    }
+                }
+                mem_live_coeff[i] = max_add * max_win_w;
+            }
+
+            const double scale =
+                static_cast<double>(master.live.adjustment) *
+                static_cast<double>(chart.difficulty_factor) /
+                static_cast<double>(chart.full.converted_count);
+            const double note_slack = static_cast<double>(num_notes + 3) * 2.0;
+            member_ub_fn = [base_weight, max_note_up, scale, note_slack,
+                            mem_live_coeff = std::move(mem_live_coeff)](
+                               const std::vector<int> &tm, double max_power) -> double {
+                if (max_power < 0.0)
+                    return std::numeric_limits<double>::infinity();
+                double live_w = 0.0;
+                for (int m : tm)
+                    live_w += mem_live_coeff[static_cast<size_t>(m)];
+                return max_power * scale * (base_weight * max_note_up + live_w) * 1.001 +
+                       note_slack;
+            };
+        }
+    }
+
     auto run_shard = [&](std::optional<int> shard_idx,
                          std::optional<int> shard_cnt) -> SearchOutput {
         auto eval_team = make_evaluator();
@@ -2159,6 +2637,7 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
         input.time_limit_ms = exact_time_limit_ms;
         input.shard_index = shard_idx;
         input.shard_count = shard_cnt;
+        input.member_upper_bound = member_ub_fn;
         input.skill = [](int, int) {
             return std::make_pair(0.0, std::numeric_limits<double>::max() / 16);
         };

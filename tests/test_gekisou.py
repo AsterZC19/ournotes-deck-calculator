@@ -1408,6 +1408,314 @@ class GekisouTestCase(unittest.TestCase):
             "13005 Just 转换必须实际触发并提升得分以覆盖限次耗尽路径",
         )
 
+    def test_18_condition_4012_4013_propagation(self) -> None:
+        """测试 18: 4012 (曲属性) 与 4013 (曲乐队) 在队长综合力与支持技能路径正确传播。"""
+        base_doc = json.loads(self.fixture_path.read_text(encoding="utf-8"))
+        base_doc["song"]["type"] = 1
+        base_doc["song"]["bands"] = [7]
+        # PrecomputedProbPower reads catalog leader skills/conditions; ResolveSlotSkill & Factory
+        # read gekisou_master_tables support skills/conditions. Wire both.
+        base_doc["catalog"]["targets"].extend(
+            [{"id": 9101, "music_type": 1}, {"id": 9102, "band": 7}]
+        )
+        base_doc["catalog"]["conditions"] = [
+            {"id": 9201, "type": 4012, "targets": [9101], "positive": True},
+            {"id": 9202, "type": 4013, "targets": [9102], "positive": True},
+        ]
+        base_doc["catalog"]["condition_groups"] = [
+            {"group": 9301, "rows": [[9201]]},
+            {"group": 9302, "rows": [[9202]]},
+        ]
+        base_doc["catalog"]["leader_skills"] = [
+            {
+                "id": 1,
+                "effects": [
+                    {
+                        "level": 5,
+                        "effect_type": 1000,
+                        "value": 2400,
+                        "condition_group": 9301,
+                    }
+                ],
+            }
+        ]
+        gmt = base_doc["gekisou_master_tables"]
+        gmt["MasterSkillTarget"].extend(
+            [
+                {
+                    "_id": 9101,
+                    "_skillTargetType": 0,
+                    "_characterID": 0,
+                    "_bandID": 0,
+                    "_cardType": 0,
+                    "_tagID": 0,
+                    "_judgement": -1,
+                    "_liveMusicType": 1,
+                    "_gekisouMissionType": 0,
+                    "_liveSkillCategories": [],
+                    "_gekisouSkillCategories": [],
+                },
+                {
+                    "_id": 9102,
+                    "_skillTargetType": 0,
+                    "_characterID": 0,
+                    "_bandID": 7,
+                    "_cardType": 0,
+                    "_tagID": 0,
+                    "_judgement": -1,
+                    "_liveMusicType": 0,
+                    "_gekisouMissionType": 0,
+                    "_liveSkillCategories": [],
+                    "_gekisouSkillCategories": [],
+                },
+            ]
+        )
+        gmt["MasterSkillCondition"].extend(
+            [
+                {
+                    "_id": 9201,
+                    "_conditionType": 4012,
+                    "_conditionValues": [],
+                    "_isPositive": True,
+                    "_conditionTargetIDs": [9101],
+                },
+                {
+                    "_id": 9202,
+                    "_conditionType": 4013,
+                    "_conditionValues": [],
+                    "_isPositive": True,
+                    "_conditionTargetIDs": [9102],
+                },
+            ]
+        )
+        gmt["MasterSkillConditionSet"].extend(
+            [
+                {"_id": 9301, "_group": 9301, "_conditionIds": [9201]},
+                {"_id": 9302, "_group": 9302, "_conditionIds": [9202]},
+            ]
+        )
+        # Leader 1 (on member 3) gets +2400 bp conditioned on 4012 or 4013.
+        for e in gmt["MasterLeaderSkillEffect"]:
+            if e["_leaderSkillID"] == 1:
+                e["_skillConditionGroup"] = 9301
+        # Snap 1 support skill 1 (15000: live skill duration extend) gated on 4013.
+        for e in gmt["MasterSupportSkillEffect"]:
+            if e["_supportSkillID"] == 1:
+                e["_skillConditionGroup"] = 9302
+                e["_skillTriggerConditionGroup"] = 53
+        formation = {
+            "schema": "ournotes-deck-formation@1",
+            "leader": 3,
+            "slots": [
+                {"slot": 0, "member": 3, "snapshot": 1},
+                {"slot": 1, "member": 1, "snapshot": 2},
+                {"slot": 2, "member": 2, "snapshot": 3},
+                {"slot": 3, "member": 4, "snapshot": 4},
+                {"slot": 4, "member": 5, "snapshot": 5},
+            ],
+        }
+        hit = self.run_bridge("score", {"problem": base_doc, "formation": formation})
+        # Flip music type to miss 4012 (leader bonus drops).
+        miss_4012 = copy.deepcopy(base_doc)
+        miss_4012["song"]["type"] = 2
+        res_4012 = self.run_bridge("score", {"problem": miss_4012, "formation": formation})
+        self.assertGreater(hit["power"], res_4012["power"])
+        self.assertGreater(hit["mean"], res_4012["mean"])
+
+        # Gate leader 1 on 4013 and flip song.bands to miss 4013 (both leader & support drop).
+        base_doc["catalog"]["leader_skills"][0]["effects"][0]["condition_group"] = 9302
+        for e in base_doc["gekisou_master_tables"]["MasterLeaderSkillEffect"]:
+            if e["_leaderSkillID"] == 1:
+                e["_skillConditionGroup"] = 9302
+        hit_4013 = self.run_bridge("score", {"problem": base_doc, "formation": formation})
+        miss_4013 = copy.deepcopy(base_doc)
+        miss_4013["song"]["bands"] = [8]
+        res_4013 = self.run_bridge("score", {"problem": miss_4013, "formation": formation})
+        self.assertGreater(hit_4013["power"], res_4013["power"])
+        self.assertGreater(hit_4013["mean"], res_4013["mean"])
+
+        # Support-only 4013 check: remove leader condition so power is identical, mean differs.
+        sup_hit_doc = copy.deepcopy(base_doc)
+        sup_hit_doc["catalog"]["leader_skills"] = []
+        sup_miss_doc = copy.deepcopy(sup_hit_doc)
+        sup_miss_doc["song"]["bands"] = [8]
+        sup_hit = self.run_bridge("score", {"problem": sup_hit_doc, "formation": formation})
+        sup_miss = self.run_bridge("score", {"problem": sup_miss_doc, "formation": formation})
+        self.assertEqual(sup_hit["power"], sup_miss["power"])
+        self.assertGreater(sup_hit["mean"], sup_miss["mean"])
+
+    def test_19_luck_curve_fractional_speed_cache(self) -> None:
+        """测试 19: luck_curve 按精确浮点 speed 缓存，两个不同的小数 speed 不应碰撞。"""
+        base_doc = json.loads(self.fixture_path.read_text(encoding="utf-8"))
+        base_doc["song"]["gekisou_missions"] = [2, 2, 2]
+        # Member 1 and 2 have gk_skill 7 (Luck mission).
+        formation = {
+            "schema": "ournotes-deck-formation@1",
+            "leader": 1,
+            "slots": [
+                {"slot": 0, "member": 1, "snapshot": 1},
+                {"slot": 1, "member": 2, "snapshot": 2},
+                {"slot": 2, "member": 3, "snapshot": 3},
+                {"slot": 3, "member": 4, "snapshot": 4},
+                {"slot": 4, "member": 5, "snapshot": 5},
+            ],
+        }
+
+        def make_speed_doc(speed_bp_a: int, speed_bp_b: int) -> dict:
+            d = copy.deepcopy(base_doc)
+            gmt = d["gekisou_master_tables"]
+            gmt["MasterGekisouSupportSkill"].extend(
+                [
+                    {
+                        "_id": 9911,
+                        "_nameTextID": "spd_a",
+                        "_descriptionTextFormatID": "spd_a",
+                        "_skillIconID": 1,
+                        "_gekisouSupportSkillExecTiming": 1,
+                        "_gekisouMissionType": 2,
+                        "_displaySkillCategories": [1],
+                    },
+                    {
+                        "_id": 9912,
+                        "_nameTextID": "spd_b",
+                        "_descriptionTextFormatID": "spd_b",
+                        "_skillIconID": 1,
+                        "_gekisouSupportSkillExecTiming": 1,
+                        "_gekisouMissionType": 2,
+                        "_displaySkillCategories": [1],
+                    },
+                ]
+            )
+            gmt["MasterGekisouSupportSkillEffect"].extend(
+                [
+                    {
+                        "_id": 991101,
+                        "_gekisouSupportSkillID": 9911,
+                        "_level": 5,
+                        "_skillTriggerConditionGroup": 260,
+                        "_skillTriggerType": 1,
+                        "_skillConditionGroup": 0,
+                        "_skillReleaseConditionGroup": 0,
+                        "_skillTargetIDs": [],
+                        "_skillEffectType": 11001,
+                        "_activationTimeSecond": 20.0,
+                        "_effectValue": speed_bp_a,
+                        "_maxEffectValue": 0,
+                        "_effectLimitCount": 0,
+                        "_skillCumulativeConditionID": 0,
+                        "_effectExecuteLimitCount": 0,
+                        "_effectExecuteLimitResetConditionGroup": 0,
+                        "_icon": "",
+                    },
+                    {
+                        "_id": 991201,
+                        "_gekisouSupportSkillID": 9912,
+                        "_level": 5,
+                        "_skillTriggerConditionGroup": 260,
+                        "_skillTriggerType": 1,
+                        "_skillConditionGroup": 0,
+                        "_skillReleaseConditionGroup": 0,
+                        "_skillTargetIDs": [],
+                        "_skillEffectType": 11001,
+                        "_activationTimeSecond": 20.0,
+                        "_effectValue": speed_bp_b,
+                        "_maxEffectValue": 0,
+                        "_effectLimitCount": 0,
+                        "_skillCumulativeConditionID": 0,
+                        "_effectExecuteLimitCount": 0,
+                        "_effectExecuteLimitResetConditionGroup": 0,
+                        "_icon": "",
+                    },
+                ]
+            )
+            gmt["MasterSupportCard"][0]["_gekisouSupportSkillId01"] = 9911
+            gmt["MasterSupportCard"][1]["_gekisouSupportSkillId01"] = 9912
+            return d
+
+        zero = self.run_bridge(
+            "score",
+            {"problem": make_speed_doc(0, 0), "formation": formation, "options": {"seeds": []}},
+        )
+        slow = self.run_bridge(
+            "score",
+            {"problem": make_speed_doc(1000, 0), "formation": formation, "options": {"seeds": []}},
+        )
+        fast = self.run_bridge(
+            "score",
+            {"problem": make_speed_doc(8000, 0), "formation": formation, "options": {"seeds": []}},
+        )
+        both = self.run_bridge(
+            "score",
+            {
+                "problem": make_speed_doc(1000, 8000),
+                "formation": formation,
+                "options": {"seeds": []},
+            },
+        )
+        self.assertGreater(slow["mean"], zero["mean"])
+        self.assertGreater(fast["mean"], slow["mean"])
+        self.assertGreater(
+            both["mean"],
+            slow["mean"],
+            "不同小数 speed (0.1 vs 0.8/0.9) 在 luck_curve 缓存中必须区分",
+        )
+
+    def test_20_timeout_bound_and_bnb_soundness(self) -> None:
+        """测试 20: gekiso_search B&B 上界与穷举 Oracle 完全一致，且超时不返回虚假 bound。"""
+        cand_small = {
+            "members": [{"id": i} for i in range(1, 7)],
+            "snaps": [{"id": i} for i in range(1, 6)],
+        }
+        oracle = self.run_bridge(
+            "rank",
+            {
+                "problem": str(self.fixture_path),
+                "candidates": cand_small,
+                "criterion": "mean",
+                "k": 3,
+                "oracle": True,
+                "options": {"seeds": [0]},
+            },
+        )
+        bnb = self.run_bridge(
+            "rank",
+            {
+                "problem": str(self.fixture_path),
+                "candidates": cand_small,
+                "criterion": "mean",
+                "k": 3,
+                "options": {"seeds": [0]},
+            },
+        )
+        self.assertTrue(oracle["optimality_certified"])
+        self.assertTrue(bnb["optimality_certified"])
+        self.assertTrue(bnb["search_complete"])
+        self.assertEqual(bnb["bound"], bnb["hits"][0]["score"])
+        self.assertEqual(
+            [h["score"] for h in bnb["hits"]],
+            [h["score"] for h in oracle["hits"]],
+        )
+
+        # Tiny time limit forces incomplete search -> bound must be null, never hits[0]["score"].
+        doc = json.loads(self.fixture_path.read_text(encoding="utf-8"))
+        cand_timeout = {
+            "members": [{"id": m["_id"]} for m in doc["gekisou_master_tables"]["MasterMemberCard"][:8]],
+            "snaps": [{"id": s["_id"]} for s in doc["gekisou_master_tables"]["MasterSupportCard"][:6]],
+        }
+        timed_out = self.run_bridge(
+            "rank",
+            {
+                "problem": doc,
+                "candidates": cand_timeout,
+                "criterion": "mean",
+                "k": 1,
+                "options": {"time_limit_ms": 0.001, "seeds": [0]},
+            },
+        )
+        self.assertFalse(timed_out["search_complete"])
+        self.assertFalse(timed_out["optimality_certified"])
+        self.assertIsNone(timed_out["bound"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -285,6 +285,7 @@ MusicView parse_music(const Json *song) {
         return out;
     out.music_type = row_i32(*song, "type");
     out.best_tags = row_list(*song, "tags");
+    out.song_bands = row_list(*song, "bands");
     out.memory_key = row_i32(*song, "id");
     return out;
 }
@@ -570,9 +571,16 @@ Json handle_gekisou_score_impl(const Json &input) {
     }
 
     validate_skill_support(master, box.members, slot_snaps);
+    MusicView music = parse_music(view.song);
+    std::vector<std::string> unsupported_live_support;
     std::vector<SlotSkill> slot_skills;
     for (size_t i = 0; i < box.members.size(); ++i)
-        slot_skills.push_back(resolve_slot_skill(master, box.members[i], slot_snaps[i]));
+        slot_skills.push_back(resolve_slot_skill(master, box.members[i], slot_snaps[i],
+                                                 &unsupported_live_support, &music));
+    std::sort(unsupported_live_support.begin(), unsupported_live_support.end());
+    unsupported_live_support.erase(
+        std::unique(unsupported_live_support.begin(), unsupported_live_support.end()),
+        unsupported_live_support.end());
     std::vector<Performer> deck;
     for (size_t i = 0; i < box.members.size(); ++i)
         deck.push_back(make_performer(master, box.members[i], slot_snaps[i]));
@@ -594,10 +602,9 @@ Json handle_gekisou_score_impl(const Json &input) {
                             : seeds.empty() ? "nominal_expectation"
                                             : "sample_mean";
     std::unordered_map<std::string, LuckCurve> curve_cache;
-    GekisoContext context = gekiso_context(master, chart, deck, seeds, curve_cache);
+    GekisoContext context = gekiso_context(master, chart, deck, seeds, curve_cache, &music);
 
     PlayerState player = parse_player(input.find("player"));
-    MusicView music = parse_music(view.song);
     double power = 0.0;
     std::vector<double> slot_powers;
     bool has_slot_powers = false;
@@ -648,6 +655,12 @@ Json handle_gekisou_score_impl(const Json &input) {
     details.set("span", std::move(span));
     details.set("notes_count", Json(static_cast<int64_t>(chart.notes.size())));
     details.set("luck_present", Json(chart.luck));
+    if (!unsupported_live_support.empty()) {
+        Json unsup = Json::array();
+        for (const auto &s : unsupported_live_support)
+            unsup.push_back(Json(s));
+        details.set("unsupported_skills", std::move(unsup));
+    }
     out.set("details", std::move(details));
     return out;
 }
@@ -1081,9 +1094,13 @@ Json handle_gekisou_rank_impl(const Json &input) {
         else
             scope = "exact_seeded_oracle";
         out.set("optimality_scope", Json(scope));
-        out.set("bound", Json(search.hits.empty()
-                                  ? 0.0
-                                  : order_key(search.hits.front().detail.scores, criterion)));
+        if (search.proven) {
+            out.set("bound", Json(search.hits.empty()
+                                      ? 0.0
+                                      : order_key(search.hits.front().detail.scores, criterion)));
+        } else {
+            out.set("bound", search.has_bound ? Json(search.bound) : Json());
+        }
         Json stats = Json::object();
         stats.set("total_teams", Json(search.stats.exact));
         stats.set("member_sets", Json(static_cast<int64_t>(search.hits.size())));
@@ -1096,10 +1113,15 @@ Json handle_gekisou_rank_impl(const Json &input) {
         if (search.proven)
             scope = (seeds.empty() || !chart.luck) ? "exact_global" : "exact_seeded";
         out.set("optimality_scope", Json(scope));
-        double bound = 0.0;
-        if (const Json *first = out.find("hits"); first && first->is_array() && first->size() > 0)
-            bound = row_f64(first->at(0), "score", 0.0);
-        out.set("bound", Json(bound));
+        if (search.proven) {
+            double bound = 0.0;
+            if (const Json *first = out.find("hits");
+                first && first->is_array() && first->size() > 0)
+                bound = row_f64(first->at(0), "score", 0.0);
+            out.set("bound", Json(bound));
+        } else {
+            out.set("bound", search.has_bound ? Json(search.bound) : Json());
+        }
         out.set("stats", search_stats_json(search.stats));
     }
     Json seed_values = Json::array();

@@ -695,27 +695,62 @@ ResolvedBox resolve_box(const EngineMaster &master, const std::vector<MemberInpu
 
 bool is_target_member(const MemberState &member, const TargetRow &target) {
     const auto &card = member.card;
-    if (target.band_id > 0 && target.band_id == card.band_id)
-        return true;
-    if (target.card_type != 0 && target.card_type == card.card_type)
-        return true;
-    if (target.character_id > 0 && target.character_id == card.character_id)
-        return true;
-    if (target.tag_id > 0 && std::find(card.best_tags.begin(), card.best_tags.end(),
-                                       target.tag_id) != card.best_tags.end())
-        return true;
-    for (int32_t c : target.live_skill_categories) {
-        if (std::find(member.live_skill_categories.begin(), member.live_skill_categories.end(),
-                      c) != member.live_skill_categories.end())
-            return true;
+    bool has_filter = false;
+    if (target.band_id > 0) {
+        has_filter = true;
+        if (target.band_id != card.band_id)
+            return false;
     }
-    for (int32_t c : target.gekisou_skill_categories) {
-        if (std::find(member.gekiso_skill_categories.begin(), member.gekiso_skill_categories.end(),
-                      c) != member.gekiso_skill_categories.end())
-            return true;
+    if (target.card_type != 0) {
+        has_filter = true;
+        if (target.card_type != card.card_type)
+            return false;
     }
-    return target.gekisou_mission_type != 0 &&
-           target.gekisou_mission_type == member.gekiso_mission_type;
+    if (target.character_id > 0) {
+        has_filter = true;
+        if (target.character_id != card.character_id)
+            return false;
+    }
+    if (target.tag_id > 0) {
+        has_filter = true;
+        if (std::find(card.best_tags.begin(), card.best_tags.end(), target.tag_id) ==
+            card.best_tags.end())
+            return false;
+    }
+    if (!target.live_skill_categories.empty()) {
+        has_filter = true;
+        bool hit = false;
+        for (int32_t c : target.live_skill_categories) {
+            if (c != 0 && std::find(member.live_skill_categories.begin(),
+                                    member.live_skill_categories.end(),
+                                    c) != member.live_skill_categories.end()) {
+                hit = true;
+                break;
+            }
+        }
+        if (!hit)
+            return false;
+    }
+    if (!target.gekisou_skill_categories.empty()) {
+        has_filter = true;
+        bool hit = false;
+        for (int32_t c : target.gekisou_skill_categories) {
+            if (c != 0 && std::find(member.gekiso_skill_categories.begin(),
+                                    member.gekiso_skill_categories.end(),
+                                    c) != member.gekiso_skill_categories.end()) {
+                hit = true;
+                break;
+            }
+        }
+        if (!hit)
+            return false;
+    }
+    if (target.gekisou_mission_type != 0) {
+        has_filter = true;
+        if (target.gekisou_mission_type != member.gekiso_mission_type)
+            return false;
+    }
+    return has_filter;
 }
 
 bool matches_targets(const EngineMaster &master, const MemberState &member,
@@ -831,6 +866,7 @@ PrecomputedProbPower::PrecomputedProbPower(const Json *prob) {
 
     song_type = song ? row_i32(*song, "type") : 0;
     song_tags = song ? row_list(*song, "tags") : std::vector<int32_t>{};
+    song_bands = song ? row_list(*song, "bands") : std::vector<int32_t>{};
 
     def_cr = get_vec3(fix, "character_rank_bonus");
     def_ctr = get_vec3(fix, "character_total_rank_bonus");
@@ -999,48 +1035,69 @@ bool PrecomputedProbPower::match_cat_targets(const MemberState &m,
         if (tit == target_map.end())
             continue;
         const CatTarget &t = tit->second;
-        bool matched = false;
-        if (t.band > 0 && t.band == m.card.band_id)
-            matched = true;
-        if (!matched && t.character > 0 && t.character == m.card.character_id)
-            matched = true;
-        if (!matched && t.card_type > 0 && t.card_type == m.card.card_type)
-            matched = true;
-        if (!matched && t.tag > 0 &&
-            std::find(m.card.best_tags.begin(), m.card.best_tags.end(), t.tag) !=
+        bool has_filter = false;
+        bool ok = true;
+        if (t.band > 0) {
+            has_filter = true;
+            if (t.band != m.card.band_id)
+                ok = false;
+        }
+        if (ok && t.character > 0) {
+            has_filter = true;
+            if (t.character != m.card.character_id)
+                ok = false;
+        }
+        if (ok && t.card_type != 0) {
+            has_filter = true;
+            if (t.card_type != m.card.card_type)
+                ok = false;
+        }
+        if (ok && t.tag > 0) {
+            has_filter = true;
+            if (std::find(m.card.best_tags.begin(), m.card.best_tags.end(), t.tag) ==
                 m.card.best_tags.end())
-            matched = true;
-        if (!matched && t.gekisou_mission_type > 0) {
+                ok = false;
+        }
+        if (ok && t.gekisou_mission_type > 0) {
+            has_filter = true;
             int32_t m_gm = m.gekiso_mission_type;
             if (m_gm == 0) {
                 auto gkit = gk_mission_by_skill.find(m.card.gekiso_skill_id);
                 if (gkit != gk_mission_by_skill.end())
                     m_gm = gkit->second;
             }
-            if (m_gm == t.gekisou_mission_type)
-                matched = true;
+            if (m_gm != t.gekisou_mission_type)
+                ok = false;
         }
-        if (!matched) {
+        if (ok && !t.live_skill_categories.empty()) {
+            has_filter = true;
+            bool hit = false;
             for (int32_t cat : t.live_skill_categories) {
                 if (cat != 0 &&
                     std::find(m.live_skill_categories.begin(), m.live_skill_categories.end(),
                               cat) != m.live_skill_categories.end()) {
-                    matched = true;
+                    hit = true;
                     break;
                 }
             }
+            if (!hit)
+                ok = false;
         }
-        if (!matched) {
+        if (ok && !t.gekisou_skill_categories.empty()) {
+            has_filter = true;
+            bool hit = false;
             for (int32_t cat : t.gekisou_skill_categories) {
                 if (cat != 0 &&
                     std::find(m.gekiso_skill_categories.begin(), m.gekiso_skill_categories.end(),
                               cat) != m.gekiso_skill_categories.end()) {
-                    matched = true;
+                    hit = true;
                     break;
                 }
             }
+            if (!hit)
+                ok = false;
         }
-        if (matched)
+        if (has_filter && ok)
             return true;
     }
     return false;
@@ -1062,7 +1119,7 @@ PrecomputedProbPower::compute_leader_rates(const std::vector<MemberState> &membe
     if (lsit == leader_skills.end())
         return leader_rates;
 
-    auto check_cond_group = [&](int32_t group_id) -> bool {
+    auto check_cond_group = [&](int32_t group_id, const MemberState &target_member) -> bool {
         if (group_id <= 0)
             return true;
         auto git = cg_map.find(group_id);
@@ -1109,8 +1166,18 @@ PrecomputedProbPower::compute_leader_rates(const std::vector<MemberState> &membe
                             }
                         }
                     }
+                } else if (cond.condition_type == 4013) {
+                    for (int32_t tid : cond.targets) {
+                        auto tit = target_map.find(tid);
+                        if (tit != target_map.end() && tit->second.band != 0 &&
+                            std::find(song_bands.begin(), song_bands.end(), tit->second.band) !=
+                                song_bands.end()) {
+                            raw_ok = true;
+                            break;
+                        }
+                    }
                 } else if (cond.condition_type == 5000) {
-                    raw_ok = match_cat_targets(leader_m, cond.targets);
+                    raw_ok = match_cat_targets(target_member, cond.targets);
                 }
                 if ((cond.is_pos ? raw_ok : !raw_ok) == false) {
                     set_ok = false;
@@ -1129,8 +1196,6 @@ PrecomputedProbPower::compute_leader_rates(const std::vector<MemberState> &membe
         const int32_t et = eff.effect_type;
         if (et != 1000 && et != 1001 && et != 1002 && et != 1003 && et != 1500 && et != 1501 &&
             et != 1502 && et != 1503)
-            continue;
-        if (!check_cond_group(eff.condition_group))
             continue;
         int64_t mult = 1;
         if (eff.cumulative_type != 0) {
@@ -1188,6 +1253,8 @@ PrecomputedProbPower::compute_leader_rates(const std::vector<MemberState> &membe
             val = eff.max_value;
         for (size_t i = 0; i < members.size(); ++i) {
             if (!match_cat_targets(members[i], eff.targets))
+                continue;
+            if (!check_cond_group(eff.condition_group, members[i]))
                 continue;
             if (et == 1000 || et == 1500) {
                 leader_rates[i][0] += val;

@@ -533,6 +533,7 @@ struct PrecomputedProbPower {
 
     int32_t song_type = 0;
     std::vector<int32_t> song_tags;
+    std::vector<int32_t> song_bands;
 
     std::array<int64_t, 3> def_cr{0, 0, 0};
     std::array<int64_t, 3> def_ctr{0, 0, 0};
@@ -785,14 +786,43 @@ inline bool performer_matches(const Performer &p, const TargetRow &t) {
         }
         return false;
     };
-    return (t.band_id > 0 && t.band_id == p.band_id) ||
-           (t.card_type != 0 && t.card_type == p.card_type) ||
-           (t.character_id > 0 && t.character_id == p.character_id) ||
-           (t.tag_id > 0 &&
-            std::find(p.tag_ids.begin(), p.tag_ids.end(), t.tag_id) != p.tag_ids.end()) ||
-           has_cat(t.live_skill_categories, p.live_skill_categories) ||
-           has_cat(t.gekisou_skill_categories, p.gekisou_skill_categories) ||
-           (t.gekisou_mission_type != 0 && t.gekisou_mission_type == p.gekisou_mission_type);
+    bool has_filter = false;
+    if (t.band_id > 0) {
+        has_filter = true;
+        if (t.band_id != p.band_id)
+            return false;
+    }
+    if (t.card_type != 0) {
+        has_filter = true;
+        if (t.card_type != p.card_type)
+            return false;
+    }
+    if (t.character_id > 0) {
+        has_filter = true;
+        if (t.character_id != p.character_id)
+            return false;
+    }
+    if (t.tag_id > 0) {
+        has_filter = true;
+        if (std::find(p.tag_ids.begin(), p.tag_ids.end(), t.tag_id) == p.tag_ids.end())
+            return false;
+    }
+    if (!t.live_skill_categories.empty()) {
+        has_filter = true;
+        if (!has_cat(t.live_skill_categories, p.live_skill_categories))
+            return false;
+    }
+    if (!t.gekisou_skill_categories.empty()) {
+        has_filter = true;
+        if (!has_cat(t.gekisou_skill_categories, p.gekisou_skill_categories))
+            return false;
+    }
+    if (t.gekisou_mission_type != 0) {
+        has_filter = true;
+        if (t.gekisou_mission_type != p.gekisou_mission_type)
+            return false;
+    }
+    return has_filter;
 }
 
 struct LiveNote {
@@ -820,6 +850,7 @@ struct LiveParams {
     int32_t converted_count = 1;
     int32_t music_length_ms = 1000;
     float assist = 1.0f;
+    std::vector<int32_t> song_bands;
 };
 
 struct LuckAction {
@@ -874,8 +905,10 @@ struct LuckCurve {
 };
 
 // Live frame simulator entrypoints (gekisou_sim.cpp)
-std::pair<float, std::vector<MissRule>> compute_luck_readers(const EngineMaster &master,
-                                                             const std::vector<Performer> &deck);
+std::pair<float, std::vector<MissRule>>
+compute_luck_readers(const EngineMaster &master, const std::vector<Performer> &deck,
+                     int32_t skill_target_music_type = 0,
+                     const std::vector<int32_t> &song_bands = {});
 void simulate_live_span(
     const EngineMaster &master, const std::vector<Performer> &deck,
     const std::vector<LiveNote> &notes, const std::vector<std::pair<int32_t, int32_t>> &events,
@@ -948,10 +981,23 @@ struct GekisoContext {
 };
 
 struct LifeGate {
-    int32_t kind = 0; // 0: always, 1: life-at-least, 2: never
+    int32_t kind = 0; // 0: always, 1: life-check, 2: never
+    int32_t op = 2001; // 2000: >, 2001: >=, 2002: <, 2003: <=
     int32_t value = 0;
     bool positive = true;
 };
+
+inline bool life_gate_matches(const LifeGate &gate, int32_t life) {
+    if (gate.kind == 0)
+        return true;
+    if (gate.kind == 2)
+        return false;
+    bool ok = (gate.op == 2000)   ? (life > gate.value)
+              : (gate.op == 2001) ? (life >= gate.value)
+              : (gate.op == 2002) ? (life < gate.value)
+                                  : (life <= gate.value);
+    return gate.positive ? ok : !ok;
+}
 
 struct SlotLiveEffect {
     int32_t type = 2000;
@@ -964,12 +1010,16 @@ struct SlotLiveEffect {
 struct SlotConvert {
     std::vector<int32_t> judgements;
     int32_t limit = 0;
+    float seconds = 0.0f;
+    LifeGate gate;
 };
 
 struct SlotSkill {
     std::vector<SlotLiveEffect> effects;
     float extension_ms = 0.0f;
     int32_t recovery = 0;
+    std::vector<std::pair<float, LifeGate>> gated_extensions;
+    std::vector<std::pair<int32_t, LifeGate>> gated_recoveries;
     std::optional<SlotConvert> convert;
 };
 
@@ -996,15 +1046,24 @@ struct OrderScores {
     size_t max_order = 0;
 };
 
+struct MusicView {
+    int32_t music_type = 0;
+    std::vector<int32_t> best_tags;
+    std::vector<int32_t> song_bands;
+    int32_t memory_key = 0;
+};
+
 GekisoChart build_gekiso_chart(const EngineMaster &master, const ChartSource &source, int32_t level,
                                const std::vector<int32_t> &missions, const Accuracy &accuracy,
                                int32_t rank = 1);
 GekisoContext gekiso_context(const EngineMaster &master, const GekisoChart &chart,
                              const std::vector<Performer> &deck, const std::vector<int32_t> &seeds,
-                             std::unordered_map<std::string, LuckCurve> &curve_cache);
+                             std::unordered_map<std::string, LuckCurve> &curve_cache,
+                             const MusicView *music = nullptr);
 SlotSkill resolve_slot_skill(const EngineMaster &master, const MemberState &member,
                              const SnapState *snap,
-                             std::vector<std::string> *unsupported = nullptr);
+                             std::vector<std::string> *unsupported = nullptr,
+                             const MusicView *music = nullptr);
 const std::vector<std::array<int32_t, 5>> &all_orders();
 bool equal_slot_skill(const SlotSkill &a, const SlotSkill &b);
 OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &chart,
@@ -1019,12 +1078,6 @@ struct PlayerState {
     int32_t vip_rank = 1;
     std::map<int32_t, int32_t> character_memory;
     std::map<int32_t, int32_t> music_memory;
-};
-
-struct MusicView {
-    int32_t music_type = 0;
-    std::vector<int32_t> best_tags;
-    int32_t memory_key = 0;
 };
 
 struct TeamPower {
@@ -1112,6 +1165,7 @@ struct SearchInput {
     std::function<double(int)> snap_bonus;
     std::function<double(const Totals &)> bound;
     std::function<std::pair<double, double>(const Team &, const Totals &)> interval;
+    std::function<double(const std::vector<int> &, double)> member_upper_bound;
     std::function<SearchExact(const Team &)> exact;
     std::function<SearchExact(const Team &, double, const std::vector<double> &)> exact_with_power;
     SearchConstraints constraints;

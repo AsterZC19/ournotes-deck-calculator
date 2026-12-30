@@ -243,8 +243,20 @@ def cmd_rank(args: argparse.Namespace) -> int:
     if not args.quiet or not args.output:
         print(f"激奏最优组队 (Top {len(result['hits'])}, 优化目标: {args.criterion}):")
         print(
-            f"搜索完备性: search_complete={result['search_complete']} scope={result['optimality_scope']}"
+            f"搜索完备性: search_complete={result['search_complete']} scope={result['optimality_scope']} bound={result.get('bound')}"
         )
+        stats = result.get("stats") or {}
+        if stats:
+            if "elapsedMs" in stats:
+                print(
+                    f"搜索统计: exact={stats.get('exact')} candidates={stats.get('candidates')} "
+                    f"elapsed={stats.get('elapsedMs', 0.0):.1f}ms"
+                )
+            elif "total_teams" in stats:
+                print(
+                    f"Oracle 统计: total_teams={stats.get('total_teams')} "
+                    f"member_sets={stats.get('member_sets')} timed_out={stats.get('timed_out')}"
+                )
         print(f"抽签模式: {result['luck_mode']} (seeds={result['seeds']})")
         for hit in result["hits"]:
             members = hit["formation"]["member_ids"]
