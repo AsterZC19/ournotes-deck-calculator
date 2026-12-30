@@ -1716,6 +1716,109 @@ class GekisouTestCase(unittest.TestCase):
         self.assertFalse(timed_out["optimality_certified"])
         self.assertIsNone(timed_out["bound"])
 
+    def test_21_score_batch_parity(self) -> None:
+        """测试 21: gekisou-score-batch 与逐条 gekisou-score 结果完全一致（含 SharedCurveCache 复用）。"""
+        base_doc = json.loads(self.fixture_path.read_text(encoding="utf-8"))
+        luck_doc = copy.deepcopy(base_doc)
+        luck_doc["song"]["gekisou_missions"] = [2, 2, 2]
+        f1 = {
+            "schema": "ournotes-deck-formation@1",
+            "leader": 1,
+            "slots": [
+                {"slot": 0, "member": 1, "snapshot": 1},
+                {"slot": 1, "member": 2, "snapshot": 2},
+                {"slot": 2, "member": 3, "snapshot": 3},
+                {"slot": 3, "member": 4, "snapshot": 4},
+                {"slot": 4, "member": 5, "snapshot": 5},
+            ],
+        }
+        f2 = {
+            "schema": "ournotes-deck-formation@1",
+            "leader": 3,
+            "slots": [
+                {"slot": 0, "member": 3, "snapshot": 2},
+                {"slot": 1, "member": 1, "snapshot": 1},
+                {"slot": 2, "member": 2, "snapshot": 3},
+                {"slot": 3, "member": 4, "snapshot": 5},
+                {"slot": 4, "member": 5, "snapshot": 4},
+            ],
+        }
+        items = [
+            {"formation": f1, "options": {"seeds": [0]}},
+            {"formation": f2, "options": {"seeds": [0]}},
+            {"problem": luck_doc, "formation": f1, "options": {"seeds": []}},
+            {"problem": luck_doc, "formation": f2, "options": {"seeds": []}},
+        ]
+        batch = self.run_bridge("score-batch", {"problem": base_doc, "items": items})
+        self.assertEqual(batch["status"], "ok")
+        self.assertEqual(batch["count"], len(items))
+        for item, actual in zip(items, batch["results"]):
+            prob = item.get("problem", base_doc)
+            ref = self.run_bridge(
+                "score",
+                {
+                    "problem": prob,
+                    "formation": item["formation"],
+                    "options": item["options"],
+                },
+            )
+            for key in ("mean", "min", "max", "min_order", "max_order", "power", "slot_powers"):
+                self.assertEqual(actual[key], ref[key], (key, item["options"]))
+
+    def test_22_mission_class_collapse_and_bounds_vs_oracle(self) -> None:
+        """测试 22: 任务感知等价类折叠、紧上界 B&B 与 Pareto 支配剪枝与穷举 Oracle 完全一致。"""
+        doc = json.loads(self.fixture_path.read_text(encoding="utf-8"))
+        # Mission 3 only: mission-1/2 gk support skills collapse out of class keys, and adding a
+        # strictly dominated clone snapshot exercises Pareto skill_dom_fn pruning.
+        doc["song"]["gekisou_missions"] = [3, 3, 3]
+        gmt = doc["gekisou_master_tables"]
+        sup_clone = copy.deepcopy(gmt["MasterSupportCard"][2])
+        sup_clone["_id"] = 999
+        sup_clone["_performancePowerMax"] = max(1, sup_clone["_performancePowerMax"] - 100)
+        sup_clone["_technicPowerMax"] = max(1, sup_clone["_technicPowerMax"] - 100)
+        sup_clone["_visualPowerMax"] = max(1, sup_clone["_visualPowerMax"] - 100)
+        gmt["MasterSupportCard"].append(sup_clone)
+        cat_clone = copy.deepcopy(doc["catalog"]["snapshots"][2])
+        cat_clone["id"] = 999
+        cat_clone["trained"] = [max(1, v - 100) for v in cat_clone["trained"]]
+        doc["catalog"]["snapshots"].append(cat_clone)
+
+        cand = {
+            "members": [{"id": i} for i in range(1, 7)],
+            "snaps": [{"id": i} for i in range(1, 6)] + [{"id": 999}],
+        }
+        for criterion in ("min", "mean", "max"):
+            oracle = self.run_bridge(
+                "rank",
+                {
+                    "problem": doc,
+                    "candidates": cand,
+                    "criterion": criterion,
+                    "k": 3,
+                    "oracle": True,
+                    "options": {"seeds": [0]},
+                },
+            )
+            bnb = self.run_bridge(
+                "rank",
+                {
+                    "problem": doc,
+                    "candidates": cand,
+                    "criterion": criterion,
+                    "k": 3,
+                    "options": {"seeds": [0]},
+                },
+            )
+            self.assertTrue(oracle["optimality_certified"])
+            self.assertTrue(bnb["optimality_certified"])
+            self.assertTrue(bnb["search_complete"])
+            self.assertEqual(bnb["bound"], bnb["hits"][0]["score"])
+            self.assertEqual(
+                [h["score"] for h in bnb["hits"]],
+                [h["score"] for h in oracle["hits"]],
+                criterion,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

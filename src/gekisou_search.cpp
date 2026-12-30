@@ -557,6 +557,8 @@ SearchOutput search_teams(const SearchInput &input) {
             // snapshots from the same equivalence class.
             const int per_class_cap = 5 + static_cast<int>(constraints.bindings.size());
             std::unordered_map<int, int> class_nonreq_count;
+            std::vector<int> kept_nonreq_cols;
+            kept_nonreq_cols.reserve(opt.size());
             std::vector<int> filtered;
             filtered.reserve(opt.size());
             for (int snap : opt) {
@@ -566,8 +568,20 @@ SearchOutput search_teams(const SearchInput &input) {
                 }
                 int col = snap < 0 ? s : snap;
                 int cls = (*input.snap_skill_class)[static_cast<size_t>(i * width + col)];
-                if (++class_nonreq_count[cls] <= per_class_cap)
-                    filtered.push_back(snap);
+                if (class_nonreq_count[cls] >= per_class_cap)
+                    continue;
+                if (input.skill_dominates) {
+                    int dom_cnt = 0;
+                    for (int prev_col : kept_nonreq_cols) {
+                        if (input.skill_dominates(i, prev_col, col) && ++dom_cnt >= per_class_cap)
+                            break;
+                    }
+                    if (dom_cnt >= per_class_cap)
+                        continue;
+                }
+                ++class_nonreq_count[cls];
+                kept_nonreq_cols.push_back(col);
+                filtered.push_back(snap);
             }
             opt = std::move(filtered);
         }
@@ -798,14 +812,20 @@ SearchOutput search_teams(const SearchInput &input) {
             return leader_score[static_cast<size_t>(a)] > leader_score[static_cast<size_t>(b)];
         return a < b;
     });
-    if (input.shard_index && input.shard_count && *input.shard_count > 1) {
+    const bool use_sharding = input.shard_index && input.shard_count && *input.shard_count > 1;
+    const int shard_idx = use_sharding ? *input.shard_index : 0;
+    const int shard_cnt = use_sharding ? *input.shard_count : 1;
+    const bool shard_by_leaders =
+        use_sharding && (static_cast<int>(leaders.size()) >= shard_cnt * 2);
+    const bool shard_inner = use_sharding && !shard_by_leaders;
+    if (shard_by_leaders) {
         std::vector<int> mine;
         for (size_t pos = 0; pos < leaders.size(); ++pos)
-            if (static_cast<int>(pos % static_cast<size_t>(*input.shard_count)) ==
-                *input.shard_index)
+            if (static_cast<int>(pos % static_cast<size_t>(shard_cnt)) == shard_idx)
                 mine.push_back(leaders[pos]);
         leaders = std::move(mine);
     }
+    int64_t inner_team_seq = 0;
 
     auto limit = [&]() {
         double value = input.floor.value_or(-std::numeric_limits<double>::infinity());
@@ -817,7 +837,7 @@ SearchOutput search_teams(const SearchInput &input) {
 
     std::vector<int> match_cand_snaps;
     match_cand_snaps.reserve(static_cast<size_t>(std::max(s, 1)));
-    std::vector<char> match_snap_seen(static_cast<size_t>(std::max(s, 1)), 0);
+    std::vector<uint8_t> match_snap_elig(static_cast<size_t>(std::max(s, 1)), 0);
     std::vector<int8_t> match_assigned;
 
     for (int leader : leaders) {
@@ -891,6 +911,40 @@ SearchOutput search_teams(const SearchInput &input) {
         if (static_cast<int>(characters.size()) < 4)
             continue;
         const size_t forced_count = forced.size();
+        bool shard_by_slot0 = false;
+        if (shard_inner && leaders.size() == 1) {
+            int64_t possible_teams = 1;
+            for (const auto &ch : forced) {
+                possible_teams *= static_cast<int64_t>(ch.size());
+                if (possible_teams >= shard_cnt * 2)
+                    break;
+            }
+            const size_t need_free = 4 - forced_count;
+            if (possible_teams < shard_cnt * 2 && need_free > 0) {
+                std::function<void(size_t, size_t, int64_t)> count_free =
+                    [&](size_t idx, size_t rem, int64_t prod) {
+                        if (possible_teams >= shard_cnt * 2)
+                            return;
+                        if (rem == 0) {
+                            possible_teams += prod;
+                            return;
+                        }
+                        if (free.size() - idx < rem)
+                            return;
+                        const int64_t next_prod = prod * static_cast<int64_t>(free[idx].size());
+                        if (next_prod >= shard_cnt * 2) {
+                            possible_teams = shard_cnt * 2;
+                            return;
+                        }
+                        count_free(idx + 1, rem - 1, next_prod);
+                        count_free(idx + 1, rem, prod);
+                    };
+                const int64_t base_teams = possible_teams;
+                possible_teams = 0;
+                count_free(0, need_free, base_teams);
+            }
+            shard_by_slot0 = (possible_teams < shard_cnt * 2);
+        }
 
         std::vector<int> chosen;
         chosen.reserve(4);
@@ -898,6 +952,10 @@ SearchOutput search_teams(const SearchInput &input) {
             if (timed_out || index > characters.size())
                 return;
             if (chosen.size() == 4) {
+                if (shard_inner && !shard_by_slot0) {
+                    if ((inner_team_seq++ % shard_cnt) != shard_idx)
+                        return;
+                }
                 std::vector<int> team_members;
                 team_members.push_back(leader);
                 team_members.insert(team_members.end(), chosen.begin(), chosen.end());
@@ -1071,6 +1129,7 @@ SearchOutput search_teams(const SearchInput &input) {
                         match_cand_snaps.clear();
                         std::array<bool, 5> slot_allows_empty{false, false, false, false, false};
                         for (size_t sl = 0; sl < 5; ++sl) {
+                            const uint8_t bit = static_cast<uint8_t>(1u << sl);
                             for (int snap : (*slot_classes[sl])[cls_idx[sl]].snaps) {
                                 if (snap < 0) {
                                     slot_allows_empty[sl] = true;
@@ -1078,14 +1137,11 @@ SearchOutput search_teams(const SearchInput &input) {
                                 }
                                 if (used[static_cast<size_t>(snap)])
                                     continue;
-                                if (!match_snap_seen[static_cast<size_t>(snap)]) {
-                                    match_snap_seen[static_cast<size_t>(snap)] = 1;
+                                if (match_snap_elig[static_cast<size_t>(snap)] == 0)
                                     match_cand_snaps.push_back(snap);
-                                }
+                                match_snap_elig[static_cast<size_t>(snap)] |= bit;
                             }
                         }
-                        for (int snap : match_cand_snaps)
-                            match_snap_seen[static_cast<size_t>(snap)] = 0;
 
                         const size_t num_cands = match_cand_snaps.size();
                         constexpr int kStates = 32;
@@ -1112,13 +1168,8 @@ SearchOutput search_teams(const SearchInput &input) {
                                     match_assigned[off + static_cast<size_t>(mask)] =
                                         (dp[static_cast<size_t>(mask)] > kNegInf) ? -1 : -2;
                             }
-                            // Precompute which slots allow this snap in their chosen class.
-                            uint8_t eligible_slots = 0;
-                            for (size_t sl = 0; sl < 5; ++sl) {
-                                const auto &sv = (*slot_classes[sl])[cls_idx[sl]].snaps;
-                                if (std::find(sv.begin(), sv.end(), snap) != sv.end())
-                                    eligible_slots |= static_cast<uint8_t>(1u << sl);
-                            }
+                            const uint8_t eligible_slots =
+                                match_snap_elig[static_cast<size_t>(snap)];
                             for (int mask = 0; mask < kStates; ++mask) {
                                 if (dp[static_cast<size_t>(mask)] == kNegInf)
                                     continue;
@@ -1140,6 +1191,8 @@ SearchOutput search_teams(const SearchInput &input) {
                             }
                             dp = next_dp;
                         }
+                        for (int snap : match_cand_snaps)
+                            match_snap_elig[static_cast<size_t>(snap)] = 0;
 
                         // Find best final mask where every remaining unset bit allows empty snap.
                         int best_mask = -1;
@@ -1181,63 +1234,97 @@ SearchOutput search_teams(const SearchInput &input) {
                         return true;
                     };
 
+                    std::array<double, 6> rem_max_snap{};
+                    for (int sl = 4; sl >= 0; --sl)
+                        rem_max_snap[static_cast<size_t>(sl)] =
+                            rem_max_snap[static_cast<size_t>(sl + 1)] +
+                            (*slot_classes[static_cast<size_t>(sl)])[0].max_power;
+                    const size_t shard_slot =
+                        (shard_by_slot0 && slot_classes[0]->size() < static_cast<size_t>(shard_cnt) &&
+                         slot_classes[1]->size() >= slot_classes[0]->size())
+                            ? 1
+                            : 0;
+
                     std::array<size_t, 5> cls_idx{};
+                    std::array<int, 5> rep_cols{};
                     std::vector<int> matched_snaps(5, -1);
-                    std::function<void(size_t)> walk_class_tuples = [&](size_t slot) {
-                        if (timed_out)
-                            return;
-                        ++output.stats.snap_nodes;
-                        if ((output.stats.snap_nodes & 63) == 0 && expired()) {
-                            unexplored = std::numeric_limits<double>::infinity();
-                            request_stop();
-                            return;
-                        }
-                        if (slot == 5) {
-                            double matched_power = 0.0;
-                            if (!match_class_tuple(cls_idx, matched_snaps, matched_power))
+                    std::function<void(size_t, double)> walk_class_tuples =
+                        [&](size_t slot, double prefix_power) {
+                            if (timed_out)
                                 return;
-                            if (input.member_upper_bound &&
-                                input.member_upper_bound(team_members, matched_power) < limit())
-                                return;
-                            Totals totals{matched_power, 0.0, 0.0, member_total_bonus};
-                            if (input.bound && input.bound(totals) < limit())
-                                return;
-                            ++output.stats.candidates;
-                            if (expired()) {
+                            ++output.stats.snap_nodes;
+                            if ((output.stats.snap_nodes & 63) == 0 && expired()) {
                                 unexplored = std::numeric_limits<double>::infinity();
                                 request_stop();
                                 return;
                             }
-                            team.snaps = matched_snaps;
-                            SearchExact exact;
-                            if (input.exact_with_power &&
-                                (!use_pre_power || input.pre_power->round_mode !=
-                                                       PrecomputedProbPower::RoundMode::None)) {
-                                std::vector<double> slot_powers(5, 0.0);
-                                for (size_t sl = 0; sl < 5; ++sl) {
-                                    int member = team_members[sl];
-                                    int col = matched_snaps[sl] < 0 ? s : matched_snaps[sl];
-                                    slot_powers[sl] =
-                                        base_power[sl] +
-                                        snap_power[static_cast<size_t>(member * width + col)];
+                            if (slot == 5) {
+                                double matched_power = 0.0;
+                                if (!match_class_tuple(cls_idx, matched_snaps, matched_power))
+                                    return;
+                                if (input.leaf_upper_bound) {
+                                    if (input.leaf_upper_bound(team_members, rep_cols,
+                                                               matched_power) < limit())
+                                        return;
+                                } else if (input.member_upper_bound &&
+                                           input.member_upper_bound(team_members, matched_power) <
+                                               limit()) {
+                                    return;
                                 }
-                                exact = input.exact_with_power(team, matched_power, slot_powers);
-                            } else {
-                                exact = input.exact(team);
-                            }
-                            ++output.stats.exact;
-                            record_exact_hit(team, totals, std::move(exact));
-                            return;
-                        }
-                        const size_t cnt = slot_classes[slot]->size();
-                        for (size_t ci = 0; ci < cnt; ++ci) {
-                            cls_idx[slot] = ci;
-                            walk_class_tuples(slot + 1);
-                            if (timed_out)
+                                Totals totals{matched_power, 0.0, 0.0, member_total_bonus};
+                                if (input.bound && input.bound(totals) < limit())
+                                    return;
+                                ++output.stats.candidates;
+                                if (expired()) {
+                                    unexplored = std::numeric_limits<double>::infinity();
+                                    request_stop();
+                                    return;
+                                }
+                                team.snaps = matched_snaps;
+                                SearchExact exact;
+                                if (input.exact_with_power &&
+                                    (!use_pre_power || input.pre_power->round_mode !=
+                                                           PrecomputedProbPower::RoundMode::None)) {
+                                    std::vector<double> slot_powers(5, 0.0);
+                                    for (size_t sl = 0; sl < 5; ++sl) {
+                                        int member = team_members[sl];
+                                        int col = matched_snaps[sl] < 0 ? s : matched_snaps[sl];
+                                        slot_powers[sl] =
+                                            base_power[sl] +
+                                            snap_power[static_cast<size_t>(member * width + col)];
+                                    }
+                                    exact =
+                                        input.exact_with_power(team, matched_power, slot_powers);
+                                } else {
+                                    exact = input.exact(team);
+                                }
+                                ++output.stats.exact;
+                                record_exact_hit(team, totals, std::move(exact));
                                 return;
-                        }
-                    };
-                    walk_class_tuples(0);
+                            }
+                            const auto &classes = *slot_classes[slot];
+                            const size_t cnt = classes.size();
+                            for (size_t ci = 0; ci < cnt; ++ci) {
+                                if (shard_by_slot0 && slot == shard_slot &&
+                                    static_cast<int>(ci % static_cast<size_t>(shard_cnt)) !=
+                                        shard_idx)
+                                    continue;
+                                cls_idx[slot] = ci;
+                                const int first_snap = classes[ci].snaps[0];
+                                rep_cols[slot] = first_snap < 0 ? s : first_snap;
+                                const double next_power = prefix_power + classes[ci].max_power;
+                                if (input.prefix_upper_bound && slot < 4) {
+                                    const double ub_power = next_power + rem_max_snap[slot + 1];
+                                    if (input.prefix_upper_bound(team_members, rep_cols, slot + 1,
+                                                                 ub_power) < limit())
+                                        continue;
+                                }
+                                walk_class_tuples(slot + 1, next_power);
+                                if (timed_out)
+                                    return;
+                            }
+                        };
+                    walk_class_tuples(0, base_sum);
                     return;
                 }
 
@@ -1377,7 +1464,8 @@ WarmStartResult run_gekisou_warm_start(
     const std::vector<int> &snap_skill_class, const SearchConstraints &constraints,
     bool allow_empty_snaps, int eff_k, double budget_ms,
     const std::function<SearchExact(const Team &, const double *, const std::vector<double> *)>
-        &eval_fn) {
+        &eval_fn,
+    const std::vector<double> *gk_sup_proxy = nullptr) {
     using clock = std::chrono::steady_clock;
     const auto ws_start = clock::now();
     const auto ws_deadline =
@@ -1443,6 +1531,7 @@ WarmStartResult run_gekisou_warm_start(
     std::vector<double> snap_power(static_cast<size_t>(n * width), 0.0);
     std::vector<double> best_snap_power(static_cast<size_t>(n), 0.0);
     std::vector<double> skill_proxy(static_cast<size_t>(n), 0.0);
+    std::vector<double> best_gk_sup_proxy(static_cast<size_t>(n), 0.0);
     std::array<double, 7> judge_share{};
     if (!chart.judgements.empty()) {
         for (int8_t j : chart.judgements)
@@ -1496,9 +1585,14 @@ WarmStartResult run_gekisou_warm_start(
             snap_power[static_cast<size_t>(i * width + j)] = sp;
             best_snap_power[static_cast<size_t>(i)] =
                 std::max(best_snap_power[static_cast<size_t>(i)], sp);
+            const double gp = gk_sup_proxy ? (*gk_sup_proxy)[static_cast<size_t>(i * width + j)]
+                                           : 0.0;
+            best_gk_sup_proxy[static_cast<size_t>(i)] =
+                std::max(best_gk_sup_proxy[static_cast<size_t>(i)], gp);
             skill_proxy[static_cast<size_t>(i)] =
                 std::max(skill_proxy[static_cast<size_t>(i)],
-                         slot_skill_proxy(slot_skill_table[static_cast<size_t>(i * width + j)]));
+                         slot_skill_proxy(slot_skill_table[static_cast<size_t>(i * width + j)]) +
+                             gp * 10.0);
             opt.push_back(j);
         }
         if (allow_empty_snaps || constraints.no_snaps) {
@@ -1830,6 +1924,95 @@ WarmStartResult run_gekisou_warm_start(
             }
             if (!improved)
                 break;
+        }
+        // Fast 2-opt pass: swap assigned snapshots across slot pairs (a, b) and probe top-2
+        // alternate class pairs to capture coupled gekiso_support_skill / 5000 synergies.
+        for (size_t a = 0; a < 5 && !ws_expired(); ++a) {
+            for (size_t b = a + 1; b < 5 && !ws_expired(); ++b) {
+                const int sa = cur_team.snaps[a];
+                const int sb = cur_team.snaps[b];
+                if (sa == sb)
+                    continue;
+                if ((sa < 0 || sb < 0) && !allow_empty_snaps && !constraints.no_snaps)
+                    continue;
+                std::vector<int> swapped = cur_team.snaps;
+                std::swap(swapped[a], swapped[b]);
+                double tot_p = 0.0;
+                std::vector<double> sp(5, 0.0);
+                for (size_t r = 0; r < 5; ++r) {
+                    const int col = swapped[r] < 0 ? s : swapped[r];
+                    sp[r] = bp[r] + snap_power[static_cast<size_t>(tm[r] * width + col)];
+                    tot_p += sp[r];
+                }
+                Team cand;
+                cand.members.assign(tm.begin(), tm.end());
+                cand.snaps = std::move(swapped);
+                ++out.candidates;
+                SearchExact ex = can_pass_power ? eval_fn(cand, &tot_p, &sp)
+                                                : eval_fn(cand, nullptr, nullptr);
+                ++out.exact;
+                const double val = ex.key;
+                record_hit(cand, std::move(ex));
+                if (val > cur_key) {
+                    cur_key = val;
+                    cur_team = std::move(cand);
+                    for (size_t r : {a, b}) {
+                        const int col = cur_team.snaps[r] < 0 ? s : cur_team.snaps[r];
+                        const int target_cls = snap_skill_class[static_cast<size_t>(tm[r] * width + col)];
+                        const auto &mcls = member_classes[static_cast<size_t>(tm[r])];
+                        for (size_t ci = 0; ci < mcls.size(); ++ci)
+                            if (mcls[ci].cls == target_cls) {
+                                cls_idx[r] = ci;
+                                break;
+                            }
+                    }
+                }
+            }
+        }
+        for (size_t a = 0; a < 5 && !ws_expired(); ++a) {
+            const auto &ma = member_classes[static_cast<size_t>(tm[a])];
+            if (ma.size() <= 1)
+                continue;
+            for (size_t b = a + 1; b < 5 && !ws_expired(); ++b) {
+                const auto &mb = member_classes[static_cast<size_t>(tm[b])];
+                if (mb.size() <= 1)
+                    continue;
+                int tried_a = 0;
+                for (size_t ca = 0; ca < ma.size() && tried_a < 2 && !ws_expired(); ++ca) {
+                    if (ca == cls_idx[a])
+                        continue;
+                    ++tried_a;
+                    int tried_b = 0;
+                    for (size_t cb = 0; cb < mb.size() && tried_b < 2 && !ws_expired(); ++cb) {
+                        if (cb == cls_idx[b])
+                            continue;
+                        ++tried_b;
+                        std::array<const std::vector<int> *, 5> allowed{};
+                        for (size_t r = 0; r < 5; ++r) {
+                            const size_t use_ci = (r == a) ? ca : ((r == b) ? cb : cls_idx[r]);
+                            allowed[r] = &member_classes[static_cast<size_t>(tm[r])][use_ci].snaps;
+                        }
+                        double tot_p = 0.0;
+                        if (!match_snaps(tm, bp, allowed, matched, tot_p, slot_p))
+                            continue;
+                        Team cand;
+                        cand.members.assign(tm.begin(), tm.end());
+                        cand.snaps = matched;
+                        ++out.candidates;
+                        SearchExact ex = can_pass_power ? eval_fn(cand, &tot_p, &slot_p)
+                                                        : eval_fn(cand, nullptr, nullptr);
+                        ++out.exact;
+                        const double val = ex.key;
+                        record_hit(cand, std::move(ex));
+                        if (val > cur_key) {
+                            cur_key = val;
+                            cur_team = std::move(cand);
+                            cls_idx[a] = ca;
+                            cls_idx[b] = cb;
+                        }
+                    }
+                }
+            }
         }
     };
 
@@ -2188,6 +2371,7 @@ WarmStartResult run_gekisou_warm_start(
                         if (mc.gekiso_mission_type == kMAll ||
                             active_missions.count(mc.gekiso_mission_type))
                             sc += 10000.0;
+                        sc += best_gk_sup_proxy[static_cast<size_t>(m)] * 2.0;
                         return sc;
                     };
                     return score_c(a) > score_c(b);
@@ -2262,26 +2446,141 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
             resolve_slot_skill(master, members[i], nullptr, nullptr, music);
     }
 
-    std::vector<int> snap_gk_sup_id(width, 0);
-    std::vector<std::array<int32_t, 4>> gk_sup_sigs;
-    for (size_t j = 0; j < s; ++j) {
-        std::array<int32_t, 4> sig{
-            snaps[j].card.gekiso_support_skill_ids[0],
-            snaps[j].card.gekiso_support_skill_ids[0] ? snaps[j].gekiso_skill_levels[0] : 0,
-            snaps[j].card.gekiso_support_skill_ids[1],
-            snaps[j].card.gekiso_support_skill_ids[1] ? snaps[j].gekiso_skill_levels[1] : 0};
-        if (sig[0] == 0 && sig[2] == 0) {
-            snap_gk_sup_id[j] = 0;
-        } else {
-            size_t found = 0;
-            while (found < gk_sup_sigs.size() && gk_sup_sigs[found] != sig)
-                ++found;
-            if (found == gk_sup_sigs.size()) {
-                if (gk_sup_sigs.size() >= 4095)
-                    throw SpecError("激奏应援技能签名种类超过 4095 上限");
-                gk_sup_sigs.push_back(sig);
+    const std::unordered_set<int32_t> active_missions(chart.setup.missions.begin(),
+                                                      chart.setup.missions.end());
+    const int32_t music_type = music ? music->music_type : 0;
+    const std::vector<int32_t> empty_bands;
+    const std::vector<int32_t> &song_bands = music ? music->song_bands : empty_bands;
+
+    std::vector<Performer> member_perf(n);
+    for (size_t i = 0; i < n; ++i)
+        member_perf[i] = make_performer(master, members[i], nullptr);
+
+    auto static_group_impossible = [&](int32_t group_id, size_t m_idx) -> bool {
+        if (!group_id)
+            return false;
+        auto git = master.condition_sets.find(group_id);
+        if (git == master.condition_sets.end() || git->second.empty())
+            return false;
+        bool saw_nonempty = false;
+        for (const auto &row : git->second) {
+            if (row.empty())
+                continue;
+            saw_nonempty = true;
+            bool row_false = false;
+            for (int32_t cid : row) {
+                auto cit = master.conditions.find(cid);
+                if (cit == master.conditions.end())
+                    continue;
+                const auto &c = cit->second;
+                std::optional<bool> known;
+                switch (c.type) {
+                case 0:
+                    break;
+                case 8000:
+                    known = false;
+                    break;
+                case 4012: {
+                    bool ok = false;
+                    for (int32_t tid : c.target_ids)
+                        if (auto tit = master.targets.find(tid);
+                            tit != master.targets.end() &&
+                            tit->second.live_music_type == music_type) {
+                            ok = true;
+                            break;
+                        }
+                    known = ok;
+                    break;
+                }
+                case 4013: {
+                    bool ok = false;
+                    for (int32_t tid : c.target_ids)
+                        if (auto tit = master.targets.find(tid);
+                            tit != master.targets.end() && tit->second.band_id != 0 &&
+                            std::find(song_bands.begin(), song_bands.end(), tit->second.band_id) !=
+                                song_bands.end()) {
+                            ok = true;
+                            break;
+                        }
+                    known = ok;
+                    break;
+                }
+                case 5000: {
+                    bool ok = false;
+                    for (int32_t tid : c.target_ids)
+                        if (auto tit = master.targets.find(tid);
+                            tit != master.targets.end() &&
+                            performer_matches(member_perf[m_idx], tit->second)) {
+                            ok = true;
+                            break;
+                        }
+                    known = ok;
+                    break;
+                }
+                case 7021:
+                    if (!chart.luck)
+                        known = false;
+                    break;
+                default:
+                    break;
+                }
+                if (known.has_value() && !(c.positive ? *known : !*known)) {
+                    row_false = true;
+                    break;
+                }
             }
-            snap_gk_sup_id[j] = static_cast<int>(found + 1);
+            if (!row_false)
+                return false;
+        }
+        return saw_nonempty;
+    };
+
+    // Mission- and condition-aware gekiso_support_skill signature per (member, snap).
+    std::vector<int> member_snap_gk_id(n * width, 0);
+    std::vector<double> gk_sup_proxy(n * width, 0.0);
+    std::map<std::vector<std::array<int32_t, 3>>, int> gk_sig_map;
+    for (size_t i = 0; i < n; ++i) {
+        if (!has_gk_skill[i])
+            continue;
+        for (size_t j = 0; j < s; ++j) {
+            std::vector<std::array<int32_t, 3>> active_sig;
+            double proxy_val = 0.0;
+            for (size_t sl = 0; sl < 2; ++sl) {
+                const int32_t sid = snaps[j].card.gekiso_support_skill_ids[sl];
+                if (!sid)
+                    continue;
+                auto sit = master.gekiso_support_skills.find(sid);
+                if (sit == master.gekiso_support_skills.end())
+                    continue;
+                const int32_t mt = sit->second.mission_type;
+                if (mt != kMAll && !active_missions.count(mt))
+                    continue;
+                const int32_t lv = snaps[j].gekiso_skill_levels[sl];
+                for (const auto &eff : sit->second.effects) {
+                    if (eff.level != lv)
+                        continue;
+                    if (static_group_impossible(eff.trigger_group, i) ||
+                        static_group_impossible(eff.condition_group, i))
+                        continue;
+                    active_sig.push_back({sid, lv, eff.id});
+                    if (eff.value > 0)
+                        proxy_val += static_cast<double>(eff.value);
+                }
+            }
+            gk_sup_proxy[i * width + j] = proxy_val;
+            if (active_sig.empty()) {
+                member_snap_gk_id[i * width + j] = 0;
+                continue;
+            }
+            std::sort(active_sig.begin(), active_sig.end());
+            auto it = gk_sig_map.find(active_sig);
+            if (it == gk_sig_map.end()) {
+                if (gk_sig_map.size() >= 4095)
+                    throw SpecError("激奏应援技能签名种类超过 4095 上限");
+                int next_id = static_cast<int>(gk_sig_map.size() + 1);
+                it = gk_sig_map.emplace(std::move(active_sig), next_id).first;
+            }
+            member_snap_gk_id[i * width + j] = it->second;
         }
     }
 
@@ -2289,12 +2588,12 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
     for (size_t i = 0; i < n; ++i) {
         std::vector<size_t> rep_cols;
         for (size_t col = 0; col < width; ++col) {
-            int gk_id = has_gk_skill[i] ? snap_gk_sup_id[col] : 0;
+            int gk_id = member_snap_gk_id[i * width + col];
             const SlotSkill &sk = slot_skill_table[i * width + col];
             int assigned = -1;
             for (size_t c_idx = 0; c_idx < rep_cols.size(); ++c_idx) {
                 size_t rcol = rep_cols[c_idx];
-                int rgk = has_gk_skill[i] ? snap_gk_sup_id[rcol] : 0;
+                int rgk = member_snap_gk_id[i * width + rcol];
                 if (gk_id == rgk && equal_slot_skill(sk, slot_skill_table[i * width + rcol])) {
                     assigned = static_cast<int>(c_idx);
                     break;
@@ -2309,43 +2608,49 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
     }
 
     const int eff_k = std::max(k, 10);
+    auto shared_curve_cache = std::make_shared<SharedCurveCache>();
+
+    struct TeamCtxKey {
+        std::array<int, 5> members{};
+        uint64_t gk_sup_key = 0;
+        bool operator==(const TeamCtxKey &o) const {
+            return gk_sup_key == o.gk_sup_key && members == o.members;
+        }
+    };
+    struct TeamCtxKeyHash {
+        size_t operator()(const TeamCtxKey &k) const {
+            uint64_t h = k.gk_sup_key * 11400714819323198485ull;
+            for (int m : k.members)
+                h ^= static_cast<uint64_t>(static_cast<uint32_t>(m) + 0x9e3779b9u) + (h << 6) +
+                     (h >> 2);
+            return static_cast<size_t>(h);
+        }
+    };
 
     auto make_evaluator = [&]() {
-        auto local_curve_cache = std::make_shared<std::unordered_map<std::string, LuckCurve>>();
-        auto last_members =
-            std::make_shared<std::array<int, 5>>(std::array<int, 5>{-1, -1, -1, -1, -1});
-        auto team_ctx_cache = std::make_shared<std::vector<std::pair<uint64_t, GekisoContext>>>();
-        return [&, local_curve_cache, last_members,
-                team_ctx_cache](const Team &team, const double *pre_total,
-                                const std::vector<double> *pre_slots) -> SearchExact {
+        auto team_ctx_cache = std::make_shared<
+            std::unordered_map<TeamCtxKey, GekisoContext, TeamCtxKeyHash>>();
+        team_ctx_cache->reserve(512);
+        return [&, team_ctx_cache](const Team &team, const double *pre_total,
+                                   const std::vector<double> *pre_slots) -> SearchExact {
             SearchExact result;
             std::vector<SlotSkill> skills;
             skills.reserve(team.members.size());
-            std::array<int, 5> cur_members{-1, -1, -1, -1, -1};
-            uint64_t gk_sup_key = 0;
+            TeamCtxKey ctx_key{{-1, -1, -1, -1, -1}, 0};
             for (size_t slot = 0; slot < team.members.size(); ++slot) {
                 size_t m_idx = static_cast<size_t>(team.members[slot]);
                 size_t col = team.snaps[slot] < 0 ? s : static_cast<size_t>(team.snaps[slot]);
                 skills.push_back(slot_skill_table[m_idx * width + col]);
                 if (slot < 5)
-                    cur_members[slot] = team.members[slot];
-                uint64_t eff_gk =
-                    static_cast<uint64_t>(has_gk_skill[m_idx] ? snap_gk_sup_id[col] : 0);
-                gk_sup_key = (gk_sup_key << 12) | (eff_gk & 0xFFFu);
+                    ctx_key.members[slot] = team.members[slot];
+                uint64_t eff_gk = static_cast<uint64_t>(member_snap_gk_id[m_idx * width + col]);
+                ctx_key.gk_sup_key = (ctx_key.gk_sup_key << 12) | (eff_gk & 0xFFFu);
             }
 
-            if (cur_members != *last_members) {
-                *last_members = cur_members;
-                team_ctx_cache->clear();
-            }
-            const GekisoContext *ctx_ptr = nullptr;
-            for (const auto &entry : *team_ctx_cache) {
-                if (entry.first == gk_sup_key) {
-                    ctx_ptr = &entry.second;
-                    break;
-                }
-            }
-            if (!ctx_ptr) {
+            auto ctx_it = team_ctx_cache->find(ctx_key);
+            if (ctx_it == team_ctx_cache->end()) {
+                if (team_ctx_cache->size() >= 4096)
+                    team_ctx_cache->clear();
                 std::vector<Performer> deck;
                 deck.reserve(team.members.size());
                 for (size_t slot = 0; slot < team.members.size(); ++slot) {
@@ -2355,11 +2660,13 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                                                 : &snaps[static_cast<size_t>(team.snaps[slot])];
                     deck.push_back(make_performer(master, member, snap));
                 }
-                team_ctx_cache->emplace_back(
-                    gk_sup_key,
-                    gekiso_context(master, chart, deck, seeds, *local_curve_cache, music));
-                ctx_ptr = &team_ctx_cache->back().second;
+                ctx_it = team_ctx_cache
+                             ->emplace(ctx_key,
+                                       gekiso_context_shared(master, chart, deck, seeds,
+                                                             *shared_curve_cache, music))
+                             .first;
             }
+            const GekisoContext &ctx_ref = ctx_it->second;
 
             if (pre_total && pre_slots) {
                 result.power = *pre_total;
@@ -2386,10 +2693,10 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                 }
             }
             result.detail.scores =
-                score_orders_gekiso(master, chart, *ctx_ptr, result.power, skills);
+                score_orders_gekiso(master, chart, ctx_ref, result.power, skills);
             result.key = order_key(result.detail.scores, criterion);
             result.detail.skills = std::move(skills);
-            result.detail.seeds = ctx_ptr->seeds;
+            result.detail.seeds = ctx_ref.seeds;
             return result;
         };
     };
@@ -2403,15 +2710,85 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
         auto ws_eval = make_evaluator();
         ws_res = run_gekisou_warm_start(master, player, members, snaps, music, chart, pre_power,
                                         slot_skill_table, snap_skill_class, constraints,
-                                        allow_empty_snaps, eff_k, ws_budget, ws_eval);
+                                        allow_empty_snaps, eff_k, ws_budget, ws_eval,
+                                        &gk_sup_proxy);
         const double spent_ms =
             std::chrono::duration<double, std::milli>(clock::now() - search_started).count();
         exact_time_limit_ms = std::max(1.0, time_limit_ms - spent_ms);
     }
 
-    // Build a sound upper bound for member-set and snapshot-class-tuple B&B pruning.
+    // Build sound member / prefix / leaf upper bounds and Pareto dominance predicate.
     // Falls back to +inf (no pruning) if any pool skill effect cannot be statically bounded.
     std::function<double(const std::vector<int> &, double)> member_ub_fn;
+    std::function<double(const std::vector<int> &, const std::array<int, 5> &, size_t, double)>
+        prefix_ub_fn;
+    std::function<double(const std::vector<int> &, const std::array<int, 5> &, double)> leaf_ub_fn;
+    std::function<bool(int, int, int)> skill_dom_fn;
+
+    bool any_convert = false;
+    for (size_t idx = 0; idx < n * width; ++idx)
+        if (slot_skill_table[idx].convert.has_value())
+            any_convert = true;
+    bool any_damage = false;
+    for (int8_t j : chart.judgements)
+        if (master.live.damage[static_cast<size_t>(j)] != 0)
+            any_damage = true;
+    if (any_convert) {
+        for (size_t j = 0; j < master.live.damage.size(); ++j)
+            if (master.live.damage[j] != 0)
+                any_damage = true;
+    }
+    bool any_neg_recovery = false;
+    for (size_t idx = 0; idx < n * width; ++idx) {
+        if (slot_skill_table[idx].recovery < 0)
+            any_neg_recovery = true;
+        for (const auto &[r, _] : slot_skill_table[idx].gated_recoveries)
+            if (r < 0)
+                any_neg_recovery = true;
+    }
+    const bool const_life_ok = (master.live.life_base > 0) && !any_damage && !any_neg_recovery;
+
+    if (const_life_ok && !any_convert) {
+        auto eq_gate = [](const LifeGate &ga, const LifeGate &gb) {
+            if (ga.kind != gb.kind)
+                return false;
+            return ga.kind != 1 ||
+                   (ga.op == gb.op && ga.value == gb.value && ga.positive == gb.positive);
+        };
+        skill_dom_fn = [&, eq_gate](int m_idx, int col_a, int col_b) -> bool {
+            const size_t mi = static_cast<size_t>(m_idx);
+            const size_t ca = static_cast<size_t>(col_a);
+            const size_t cb = static_cast<size_t>(col_b);
+            if (member_snap_gk_id[mi * width + ca] != member_snap_gk_id[mi * width + cb])
+                return false;
+            const SlotSkill &a = slot_skill_table[mi * width + ca];
+            const SlotSkill &b = slot_skill_table[mi * width + cb];
+            if (a.extension_ms < b.extension_ms || a.recovery != b.recovery ||
+                a.gated_extensions.size() != b.gated_extensions.size() ||
+                a.gated_recoveries.size() != b.gated_recoveries.size() ||
+                a.effects.size() != b.effects.size())
+                return false;
+            for (size_t i = 0; i < a.gated_extensions.size(); ++i)
+                if (a.gated_extensions[i].first != b.gated_extensions[i].first ||
+                    !eq_gate(a.gated_extensions[i].second, b.gated_extensions[i].second))
+                    return false;
+            for (size_t i = 0; i < a.gated_recoveries.size(); ++i)
+                if (a.gated_recoveries[i].first != b.gated_recoveries[i].first ||
+                    !eq_gate(a.gated_recoveries[i].second, b.gated_recoveries[i].second))
+                    return false;
+            for (size_t i = 0; i < a.effects.size(); ++i) {
+                const auto &ea = a.effects[i];
+                const auto &eb = b.effects[i];
+                if (ea.delta < 0 || eb.delta < 0 || ea.type != eb.type ||
+                    !eq_gate(ea.gate, eb.gate) || ea.judgements != eb.judgements ||
+                    ea.delta < eb.delta ||
+                    window_ms(ea.seconds, a.extension_ms) < window_ms(eb.seconds, b.extension_ms))
+                    return false;
+            }
+            return true;
+        };
+    }
+
     {
         bool bound_ok = (master.live.life_base > 0) && (master.live.life_onus <= 1.0f) &&
                         (chart.full.converted_count > 0) && (chart.full.events.size() <= 5);
@@ -2468,65 +2845,69 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
             return false;
         };
         std::vector<double> mem_gk_note(n, 0.0), mem_gk_combo(n, 0.0);
-        std::vector<double> snap_gk_note(s, 0.0), snap_gk_combo(s, 0.0);
+        std::vector<double> slot_gk_note(n * width, 0.0), slot_gk_combo(n * width, 0.0);
         for (size_t i = 0; i < n && bound_ok; ++i) {
             int32_t sid = members[i].card.gekiso_skill_id;
-            if (!sid)
-                continue;
-            auto it = master.gekiso_skills.find(sid);
-            if (it == master.gekiso_skills.end())
-                continue;
-            for (const auto &eff : it->second.effects) {
-                if (eff.level != members[i].growth.gekiso_skill_level)
-                    continue;
-                if (!effect_upper(eff, false, mem_gk_note[i], mem_gk_combo[i])) {
-                    bound_ok = false;
-                    break;
-                }
-            }
-        }
-        for (size_t j = 0; j < s && bound_ok; ++j) {
-            for (size_t sl = 0; sl < 2 && bound_ok; ++sl) {
-                int32_t sid = snaps[j].card.gekiso_support_skill_ids[sl];
-                if (!sid)
-                    continue;
-                auto it = master.gekiso_support_skills.find(sid);
-                if (it == master.gekiso_support_skills.end())
-                    continue;
-                int32_t lv = snaps[j].gekiso_skill_levels[sl];
-                for (const auto &eff : it->second.effects) {
-                    if (eff.level != lv)
-                        continue;
-                    if (!effect_upper(eff, true, snap_gk_note[j], snap_gk_combo[j])) {
-                        bound_ok = false;
-                        break;
+            if (sid) {
+                auto it = master.gekiso_skills.find(sid);
+                if (it != master.gekiso_skills.end()) {
+                    const int32_t mt = it->second.mission_type;
+                    if (mt == kMAll || active_missions.count(mt)) {
+                        for (const auto &eff : it->second.effects) {
+                            if (eff.level != members[i].growth.gekiso_skill_level)
+                                continue;
+                            if (static_group_impossible(eff.trigger_group, i) ||
+                                static_group_impossible(eff.condition_group, i))
+                                continue;
+                            if (!effect_upper(eff, false, mem_gk_note[i], mem_gk_combo[i])) {
+                                bound_ok = false;
+                                break;
+                            }
+                        }
                     }
                 }
             }
+            if (!bound_ok)
+                break;
+            for (size_t col = 0; col < width && bound_ok; ++col) {
+                double gn = mem_gk_note[i];
+                double gc = mem_gk_combo[i];
+                if (has_gk_skill[i] && col < s) {
+                    for (size_t sl = 0; sl < 2 && bound_ok; ++sl) {
+                        const int32_t ssid = snaps[col].card.gekiso_support_skill_ids[sl];
+                        if (!ssid)
+                            continue;
+                        auto it = master.gekiso_support_skills.find(ssid);
+                        if (it == master.gekiso_support_skills.end())
+                            continue;
+                        const int32_t mt = it->second.mission_type;
+                        if (mt != kMAll && !active_missions.count(mt))
+                            continue;
+                        const int32_t lv = snaps[col].gekiso_skill_levels[sl];
+                        for (const auto &eff : it->second.effects) {
+                            if (eff.level != lv)
+                                continue;
+                            if (static_group_impossible(eff.trigger_group, i) ||
+                                static_group_impossible(eff.condition_group, i))
+                                continue;
+                            if (!effect_upper(eff, true, gn, gc)) {
+                                bound_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                slot_gk_note[i * width + col] = gn;
+                slot_gk_combo[i * width + col] = gc;
+            }
         }
         if (bound_ok) {
-            double max_gk_note = 0.0, max_gk_combo = 0.0;
-            auto top5_sum = [](std::vector<double> vals) {
-                std::sort(vals.begin(), vals.end(), std::greater<double>());
-                double sum = 0.0;
-                for (size_t i = 0; i < 5 && i < vals.size(); ++i)
-                    sum += vals[i];
-                return sum;
-            };
-            max_gk_note = top5_sum(mem_gk_note) + top5_sum(snap_gk_note);
-            max_gk_combo = top5_sum(mem_gk_combo) + top5_sum(snap_gk_combo);
-            const double max_note_up = 1.0 + max_gk_note;
-            const double max_gk_mult = 1.0 + max_gk_combo;
             const double max_luck =
                 chart.luck
                     ? static_cast<double>(std::min(100 + master.live.gekiso.rush_percent, 200)) /
                           100.0
                     : 1.0;
 
-            bool any_convert = false;
-            for (size_t idx = 0; idx < n * width; ++idx)
-                if (slot_skill_table[idx].convert.has_value())
-                    any_convert = true;
             bool has_miss = false;
             for (int8_t j : chart.judgements)
                 if (j <= 2)
@@ -2537,7 +2918,7 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                     max_cf = std::max(max_cf, f32(std::min(cum, 1.0f) + 1.0f));
 
             const size_t num_notes = chart.notes.size();
-            std::vector<double> pref_w(num_notes + 1, 0.0);
+            std::vector<double> pref_w_unit(num_notes + 1, 0.0);
             for (size_t i = 0; i < num_notes; ++i) {
                 int8_t j = chart.judgements[i];
                 float jf = chart.judge_frac[j];
@@ -2550,70 +2931,137 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
                     r_mult =
                         1.0 + std::max(0.0, static_cast<double>(chart.range_percent[r]) / 100.0);
                 const double w = static_cast<double>(chart.note_frac[i]) * static_cast<double>(jf) *
-                                 static_cast<double>(cf) * max_gk_mult * max_luck * r_mult;
-                pref_w[i + 1] = pref_w[i] + w;
+                                 static_cast<double>(cf) * max_luck * r_mult;
+                pref_w_unit[i + 1] = pref_w_unit[i] + w;
             }
-            const double base_weight = pref_w[num_notes];
+            const double base_weight_unit = pref_w_unit[num_notes];
 
             std::vector<int32_t> ev_times;
             for (const auto &[_, tm] : chart.full.events)
                 ev_times.push_back(tm);
 
-            std::vector<double> mem_live_coeff(n, 0.0);
+            std::vector<char> excluded_snap_ub(s, 0);
+            for (int idx : constraints.excluded_snaps)
+                if (idx >= 0 && idx < static_cast<int>(s))
+                    excluded_snap_ub[static_cast<size_t>(idx)] = 1;
+            auto col_allowed_ub = [&](size_t col) {
+                if (col == s)
+                    return allow_empty_snaps || constraints.no_snaps;
+                return !constraints.no_snaps && !excluded_snap_ub[col];
+            };
+
+            std::vector<double> slot_live_unit(n * width, 0.0);
+            std::vector<double> mem_max_gk_note(n, 0.0), mem_max_gk_combo(n, 0.0),
+                mem_max_live_unit(n, 0.0);
             for (size_t i = 0; i < n; ++i) {
-                double max_add = 0.0;
-                int32_t max_dur = 0;
                 for (size_t col = 0; col < width; ++col) {
                     const auto &sk = slot_skill_table[i * width + col];
                     float ext = sk.extension_ms;
-                    for (const auto &[ms, _] : sk.gated_extensions)
-                        if (ms > 0.0f)
+                    for (const auto &[ms, gate] : sk.gated_extensions) {
+                        if (ms > 0.0f && (!const_life_ok ||
+                                          life_gate_matches(gate, master.live.life_base)))
                             ext = f32(ext + ms);
+                    }
                     double add = 0.0;
+                    int32_t max_dur = 0;
                     for (const auto &eff : sk.effects) {
                         if (eff.delta <= 0)
+                            continue;
+                        if (const_life_ok && !life_gate_matches(eff.gate, master.live.life_base))
                             continue;
                         add += static_cast<double>(eff.delta) / 100000.0;
                         int32_t w = window_ms(eff.seconds, ext);
                         if (w > max_dur)
                             max_dur = w;
                     }
-                    if (add > max_add)
-                        max_add = add;
-                }
-                double max_win_w = 0.0;
-                if (max_add > 0.0 && max_dur > 0) {
-                    for (int32_t start : ev_times) {
-                        const size_t lo = static_cast<size_t>(
-                            std::lower_bound(chart.times.begin(), chart.times.end(), start) -
-                            chart.times.begin());
-                        const int64_t end =
-                            std::min<int64_t>(static_cast<int64_t>(start) + max_dur, kI32Max);
-                        const size_t hi = static_cast<size_t>(
-                            std::lower_bound(chart.times.begin() + static_cast<ptrdiff_t>(lo),
-                                             chart.times.end(), static_cast<int32_t>(end)) -
-                            chart.times.begin());
-                        max_win_w = std::max(max_win_w, pref_w[hi] - pref_w[lo]);
+                    double max_win_w = 0.0;
+                    if (add > 0.0 && max_dur > 0) {
+                        for (int32_t start : ev_times) {
+                            const size_t lo = static_cast<size_t>(
+                                std::lower_bound(chart.times.begin(), chart.times.end(), start) -
+                                chart.times.begin());
+                            const int64_t end =
+                                std::min<int64_t>(static_cast<int64_t>(start) + max_dur, kI32Max);
+                            const size_t hi = static_cast<size_t>(
+                                std::lower_bound(chart.times.begin() + static_cast<ptrdiff_t>(lo),
+                                                 chart.times.end(), static_cast<int32_t>(end)) -
+                                chart.times.begin());
+                            max_win_w = std::max(max_win_w, pref_w_unit[hi] - pref_w_unit[lo]);
+                        }
+                    }
+                    const double lu = add * max_win_w;
+                    slot_live_unit[i * width + col] = lu;
+                    if (col_allowed_ub(col)) {
+                        mem_max_gk_note[i] =
+                            std::max(mem_max_gk_note[i], slot_gk_note[i * width + col]);
+                        mem_max_gk_combo[i] =
+                            std::max(mem_max_gk_combo[i], slot_gk_combo[i * width + col]);
+                        mem_max_live_unit[i] = std::max(mem_max_live_unit[i], lu);
                     }
                 }
-                mem_live_coeff[i] = max_add * max_win_w;
             }
 
-            const double scale =
-                static_cast<double>(master.live.adjustment) *
-                static_cast<double>(chart.difficulty_factor) /
-                static_cast<double>(chart.full.converted_count);
+            const double scale = static_cast<double>(master.live.adjustment) *
+                                 static_cast<double>(chart.difficulty_factor) /
+                                 static_cast<double>(chart.full.converted_count);
             const double note_slack = static_cast<double>(num_notes + 3) * 2.0;
-            member_ub_fn = [base_weight, max_note_up, scale, note_slack,
-                            mem_live_coeff = std::move(mem_live_coeff)](
-                               const std::vector<int> &tm, double max_power) -> double {
+
+            auto eval_ub = [base_weight_unit, scale, note_slack](double max_power, double gk_note,
+                                                                 double gk_combo, double live_w) {
                 if (max_power < 0.0)
                     return std::numeric_limits<double>::infinity();
-                double live_w = 0.0;
-                for (int m : tm)
-                    live_w += mem_live_coeff[static_cast<size_t>(m)];
-                return max_power * scale * (base_weight * max_note_up + live_w) * 1.001 +
+                return max_power * scale * (1.0 + gk_combo) *
+                           (base_weight_unit * (1.0 + gk_note) + live_w) * 1.001 +
                        note_slack;
+            };
+
+            member_ub_fn = [eval_ub, mem_max_gk_note, mem_max_gk_combo,
+                            mem_max_live_unit](const std::vector<int> &tm,
+                                               double max_power) -> double {
+                double gn = 0.0, gc = 0.0, lw = 0.0;
+                for (int m : tm) {
+                    const size_t mi = static_cast<size_t>(m);
+                    gn += mem_max_gk_note[mi];
+                    gc += mem_max_gk_combo[mi];
+                    lw += mem_max_live_unit[mi];
+                }
+                return eval_ub(max_power, gn, gc, lw);
+            };
+            prefix_ub_fn = [eval_ub, width, slot_gk_note, slot_gk_combo, slot_live_unit,
+                            mem_max_gk_note, mem_max_gk_combo,
+                            mem_max_live_unit](const std::vector<int> &tm,
+                                               const std::array<int, 5> &rep_cols,
+                                               size_t fixed_slots, double max_power) -> double {
+                double gn = 0.0, gc = 0.0, lw = 0.0;
+                for (size_t sl = 0; sl < 5; ++sl) {
+                    const size_t mi = static_cast<size_t>(tm[sl]);
+                    if (sl < fixed_slots) {
+                        const size_t idx = mi * width + static_cast<size_t>(rep_cols[sl]);
+                        gn += slot_gk_note[idx];
+                        gc += slot_gk_combo[idx];
+                        lw += slot_live_unit[idx];
+                    } else {
+                        gn += mem_max_gk_note[mi];
+                        gc += mem_max_gk_combo[mi];
+                        lw += mem_max_live_unit[mi];
+                    }
+                }
+                return eval_ub(max_power, gn, gc, lw);
+            };
+            leaf_ub_fn = [eval_ub, width, slot_gk_note = std::move(slot_gk_note),
+                          slot_gk_combo = std::move(slot_gk_combo),
+                          slot_live_unit = std::move(slot_live_unit)](
+                             const std::vector<int> &tm, const std::array<int, 5> &rep_cols,
+                             double max_power) -> double {
+                double gn = 0.0, gc = 0.0, lw = 0.0;
+                for (size_t sl = 0; sl < 5; ++sl) {
+                    const size_t idx = static_cast<size_t>(tm[sl]) * width +
+                                       static_cast<size_t>(rep_cols[sl]);
+                    gn += slot_gk_note[idx];
+                    gc += slot_gk_combo[idx];
+                    lw += slot_live_unit[idx];
+                }
+                return eval_ub(max_power, gn, gc, lw);
             };
         }
     }
@@ -2638,6 +3086,9 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
         input.shard_index = shard_idx;
         input.shard_count = shard_cnt;
         input.member_upper_bound = member_ub_fn;
+        input.prefix_upper_bound = prefix_ub_fn;
+        input.leaf_upper_bound = leaf_ub_fn;
+        input.skill_dominates = skill_dom_fn;
         input.skill = [](int, int) {
             return std::make_pair(0.0, std::numeric_limits<double>::max() / 16);
         };
@@ -2677,10 +3128,10 @@ SearchOutput gekiso_search(const EngineMaster &master, const PlayerState &player
             target.resize(static_cast<size_t>(eff_k));
     };
 
-    int leader_candidates = constraints.leader ? 1 : static_cast<int>(n);
     unsigned int hw = std::thread::hardware_concurrency();
-    int num_shards = std::min(leader_candidates, static_cast<int>(hw > 0 ? hw : 4));
-    num_shards = std::min(num_shards, 8);
+    int num_shards = std::min(static_cast<int>(hw > 0 ? hw : 4), 8);
+    if (n < 5)
+        num_shards = 1;
     std::vector<SearchOutput> shard_outputs;
     if (num_shards <= 1) {
         shard_outputs.push_back(run_shard(std::nullopt, std::nullopt));

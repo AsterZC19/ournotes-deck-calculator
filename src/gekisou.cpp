@@ -1138,6 +1138,260 @@ Json handle_gekisou_score(const Json &input) {
     return handle_gekisou_score_impl(input);
 }
 
+Json handle_gekisou_score_batch(const Json &input) {
+    const Json *items = input.find("items");
+    if (!items || !items->is_array())
+        throw SpecError("gekisou-score-batch 缺少 items 数组");
+    const Json *base_problem = input.find("problem");
+    const Json *base_options = input.find("options");
+    const Json *base_master_dir = input.find("master_dir");
+    const Json *base_master_tables = input.find("master_tables");
+
+    std::unordered_map<std::string, Json> parsed_problems;
+    auto resolve_prob_json = [&](const Json &prob_val) -> const Json & {
+        if (prob_val.is_string()) {
+            const std::string &path = prob_val.as_string();
+            auto it = parsed_problems.find(path);
+            if (it == parsed_problems.end())
+                it = parsed_problems.emplace(path, Json::parse_file(path)).first;
+            return it->second;
+        }
+        return prob_val;
+    };
+
+    const Json *first_prob = base_problem;
+    if ((!first_prob || first_prob->is_null()) && !items->as_array().empty())
+        first_prob = items->as_array()[0].find("problem");
+    std::string master_dir =
+        (base_master_dir && base_master_dir->is_string()) ? base_master_dir->as_string() : "";
+    const Json *master_tables =
+        (base_master_tables && !base_master_tables->is_null()) ? base_master_tables : nullptr;
+    if (first_prob && !first_prob->is_null()) {
+        const Json &pdoc = resolve_prob_json(*first_prob);
+        if (!master_tables)
+            master_tables = pdoc.find("gekisou_master_tables");
+        if (master_dir.empty()) {
+            if (const Json *meta = pdoc.find("meta"); meta && meta->is_object())
+                if (const Json *src = meta->find("source"); src && src->is_object())
+                    master_dir = json_string(src->find("master_dir"));
+        }
+    }
+    const EngineMaster master = load_master(master_dir, master_tables);
+    SharedCurveCache shared_curve_cache;
+
+    struct CachedProb {
+        GekisoChart chart;
+        PrecomputedProbPower pre_power;
+        CatalogMaps catalog;
+        MusicView music;
+        std::vector<int32_t> missions;
+        int32_t assumed_placement = 1;
+        Accuracy accuracy;
+    };
+    std::unordered_map<std::string, CachedProb> prob_cache;
+
+    Json results = Json::array();
+    for (const Json &item : items->as_array()) {
+        const Json *prob_val = item.find("problem");
+        if (!prob_val || prob_val->is_null())
+            prob_val = base_problem;
+        if (!prob_val || prob_val->is_null())
+            throw SpecError("批量评分项缺少 problem");
+        const Json *opts = item.find("options");
+        if (!opts || opts->is_null())
+            opts = base_options;
+        int32_t assumed_placement = opts ? row_i32(*opts, "assumed_placement", 1) : 1;
+        if (assumed_placement < 1 || assumed_placement > 5)
+            throw SpecError("无效的 assumed_placement: " + std::to_string(assumed_placement));
+        Accuracy accuracy;
+        if (opts) {
+            if (const Json *value = opts->find("accuracy"); value && value->is_object()) {
+                const double great_pct = row_f64(*value, "great", 0.0);
+                const double just_pct = row_f64(*value, "just", 100.0);
+                if (!std::isfinite(great_pct) || !std::isfinite(just_pct) || great_pct < 0.0 ||
+                    just_pct < 0.0 || great_pct + just_pct > 100.0 + 1e-9)
+                    throw SpecError("无效的 accuracy 判定比例");
+                accuracy.great = great_pct / 100.0;
+                accuracy.just = just_pct / 100.0;
+            }
+        }
+        std::vector<int32_t> seeds;
+        if (opts) {
+            if (const Json *sv = opts->find("seeds"); sv && sv->is_array()) {
+                for (const Json &v : sv->as_array()) {
+                    if (!v.is_integer() || v.as_int64() < 0)
+                        throw SpecError("seeds 元素必须为非负整数");
+                    seeds.push_back(static_cast<int32_t>(v.as_int64()));
+                }
+            }
+        }
+        const Json &pdoc = resolve_prob_json(*prob_val);
+        std::string pkey =
+            (prob_val->is_string() ? prob_val->as_string()
+                                   : std::to_string(reinterpret_cast<uintptr_t>(&pdoc))) +
+            "|" + std::to_string(assumed_placement) + "|" + std::to_string(accuracy.great) + "|" +
+            std::to_string(accuracy.just);
+        auto pit = prob_cache.find(pkey);
+        if (pit == prob_cache.end()) {
+            const Json *chart_j = pdoc.find("chart");
+            const Json *song_j = pdoc.find("song");
+            if (!chart_j || !song_j)
+                throw SpecError("批量评分 problem 缺少 chart 或 song");
+            const Json *missions_j = song_j->find("gekisou_missions");
+            if (!missions_j || !missions_j->is_array() || missions_j->size() != 3)
+                throw SpecError("激奏必须包含恰好 3 个有效任务 (song.gekisou_missions)");
+            std::vector<int32_t> missions;
+            for (const Json &mv : missions_j->as_array())
+                missions.push_back(json_i32(&mv));
+            ChartSource source = normalize_chart_source(*chart_j);
+            validate_chart_fevers(source);
+            int32_t play_level = row_i32(*chart_j, "level", 0);
+            if (play_level == 0)
+                play_level = 26;
+            CachedProb cp;
+            cp.chart = build_gekiso_chart(master, source, play_level, missions, accuracy,
+                                          assumed_placement);
+            cp.pre_power = PrecomputedProbPower(&pdoc);
+            cp.catalog = catalog_maps(pdoc);
+            cp.music = parse_music(song_j);
+            cp.missions = std::move(missions);
+            cp.assumed_placement = assumed_placement;
+            cp.accuracy = accuracy;
+            pit = prob_cache.emplace(pkey, std::move(cp)).first;
+        }
+        const CachedProb &cp = pit->second;
+
+        const Json *formation_input = item.find("formation");
+        if (!formation_input || !formation_input->is_object())
+            throw SpecError("批量评分项缺少 formation");
+        const Json *raw_slots = formation_input->find("slots");
+        if (!raw_slots || !raw_slots->is_array() || raw_slots->size() != 5)
+            throw SpecError("队伍必须包含恰好 5 个槽位");
+        struct BatchSlot {
+            int32_t member = 0;
+            int32_t snapshot = 0;
+        };
+        std::vector<BatchSlot> norm;
+        norm.reserve(5);
+        for (const Json &slot : raw_slots->as_array()) {
+            const Json *mem = slot.find("member");
+            if (!mem)
+                mem = slot.find("member_id");
+            const Json *snp = slot.find("snapshot");
+            if (!snp)
+                snp = slot.find("snap_id");
+            norm.push_back({json_i32(mem), snp ? json_i32(snp, 0) : 0});
+        }
+        if (const Json *leader = formation_input->find("leader"); leader && !leader->is_null()) {
+            int32_t lid = json_i32(leader);
+            auto it = std::find_if(norm.begin(), norm.end(),
+                                   [&](const BatchSlot &s) { return s.member == lid; });
+            if (it == norm.end())
+                throw SpecError("指定的队长卡片不在编队槽位中");
+            if (it != norm.begin())
+                std::swap(norm.front(), *it);
+        }
+
+        std::vector<MemberInput> member_inputs;
+        std::vector<SnapInput> snap_inputs;
+        std::vector<std::string> slot_snap_keys;
+        for (size_t i = 0; i < norm.size(); ++i) {
+            const auto &slot = norm[i];
+            const Json *cat_m = cp.catalog.members.count(slot.member)
+                                    ? cp.catalog.members.at(slot.member)
+                                    : nullptr;
+            MemberInput mi;
+            mi.key = "m_" + std::to_string(i) + "_" + std::to_string(slot.member);
+            mi.card_id = slot.member;
+            if (cat_m) {
+                mi.level = optional_int(cat_m, "level");
+                mi.awake = optional_int(cat_m, "awake");
+                mi.rank = optional_int(cat_m, "rank");
+                mi.live_skill_level = optional_int(cat_m, "live_skill_level");
+                mi.gekiso_skill_level = optional_int(cat_m, "gekiso_skill_level");
+            }
+            member_inputs.push_back(std::move(mi));
+            if (slot.snapshot > 0) {
+                std::string sk = "s_" + std::to_string(i) + "_" + std::to_string(slot.snapshot);
+                const Json *cat_s = cp.catalog.snaps.count(slot.snapshot)
+                                        ? cp.catalog.snaps.at(slot.snapshot)
+                                        : nullptr;
+                SnapInput si;
+                si.key = sk;
+                si.card_id = slot.snapshot;
+                if (cat_s) {
+                    si.level = optional_int(cat_s, "level");
+                    si.rank = optional_int(cat_s, "rank");
+                }
+                snap_inputs.push_back(std::move(si));
+                slot_snap_keys.push_back(std::move(sk));
+            } else {
+                slot_snap_keys.push_back("");
+            }
+        }
+        ResolvedBox box = resolve_box(master, member_inputs, snap_inputs);
+        if (!box.unknown.empty())
+            throw SpecError("批量评分包含未知成员或快照卡片");
+        std::unordered_map<std::string, const SnapState *> snap_map;
+        for (const auto &sn : box.snaps)
+            snap_map[sn.key] = &sn;
+        std::vector<const SnapState *> slot_snaps;
+        for (const auto &sk : slot_snap_keys) {
+            auto it = snap_map.find(sk);
+            slot_snaps.push_back(sk.empty() || it == snap_map.end() ? nullptr : it->second);
+        }
+        std::vector<std::string> unsup;
+        std::vector<SlotSkill> slot_skills;
+        std::vector<Performer> deck;
+        for (size_t i = 0; i < box.members.size(); ++i) {
+            slot_skills.push_back(
+                resolve_slot_skill(master, box.members[i], slot_snaps[i], &unsup, &cp.music));
+            deck.push_back(make_performer(master, box.members[i], slot_snaps[i]));
+        }
+        GekisoContext context = gekiso_context_shared(master, cp.chart, deck, seeds,
+                                                      shared_curve_cache, &cp.music);
+        double power = 0.0;
+        std::vector<double> slot_powers;
+        if (const Json *pi = item.find("power"); pi && pi->is_number()) {
+            power = pi->as_double();
+        } else {
+            TeamPowerResult pr = cp.pre_power.calc(box.members, slot_snaps, 0);
+            power = pr.total;
+            slot_powers = std::move(pr.slots);
+        }
+        OrderScores scores = score_orders_gekiso(master, cp.chart, context, power, slot_skills);
+        Json res = Json::object();
+        res.set("status", Json("ok"));
+        res.set("mean", Json(scores.mean));
+        res.set("max", Json(scores.max));
+        res.set("min", Json(scores.min));
+        res.set("max_order", Json(static_cast<int64_t>(scores.max_order)));
+        res.set("min_order", Json(static_cast<int64_t>(scores.min_order)));
+        res.set("power", Json(power));
+        if (!slot_powers.empty()) {
+            Json sp = Json::array();
+            for (double v : slot_powers)
+                sp.push_back(Json(v));
+            res.set("slot_powers", std::move(sp));
+        }
+        res.set("assumed_placement", Json(cp.assumed_placement));
+        if (!unsup.empty()) {
+            std::sort(unsup.begin(), unsup.end());
+            unsup.erase(std::unique(unsup.begin(), unsup.end()), unsup.end());
+            Json ua = Json::array();
+            for (const auto &s : unsup)
+                ua.push_back(Json(s));
+            res.set("unsupported_skills", std::move(ua));
+        }
+        results.push_back(std::move(res));
+    }
+    Json out = Json::object();
+    out.set("status", Json("ok"));
+    out.set("count", Json(static_cast<int64_t>(results.size())));
+    out.set("results", std::move(results));
+    return out;
+}
+
 Json handle_gekisou_rank(const Json &input) {
     return handle_gekisou_rank_impl(input);
 }

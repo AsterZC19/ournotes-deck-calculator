@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -603,6 +604,7 @@ struct PrecomputedProbPower {
     std::unordered_map<int32_t, int32_t> gk_mission_by_skill;
     std::unordered_map<int32_t, std::vector<CatLeaderEff>> leader_skills;
 
+    PrecomputedProbPower() = default;
     explicit PrecomputedProbPower(const Json *prob);
     double round_val(double value) const;
     double apply_rate(double base_val, int64_t rate_bp) const;
@@ -904,6 +906,11 @@ struct LuckCurve {
     std::unordered_map<int32_t, double> both;
 };
 
+struct SharedCurveCache {
+    std::mutex mtx;
+    std::unordered_map<std::string, std::shared_ptr<const LuckCurve>> map;
+};
+
 // Live frame simulator entrypoints (gekisou_sim.cpp)
 std::pair<float, std::vector<MissRule>>
 compute_luck_readers(const EngineMaster &master, const std::vector<Performer> &deck,
@@ -1060,6 +1067,11 @@ GekisoContext gekiso_context(const EngineMaster &master, const GekisoChart &char
                              const std::vector<Performer> &deck, const std::vector<int32_t> &seeds,
                              std::unordered_map<std::string, LuckCurve> &curve_cache,
                              const MusicView *music = nullptr);
+GekisoContext gekiso_context_shared(const EngineMaster &master, const GekisoChart &chart,
+                                    const std::vector<Performer> &deck,
+                                    const std::vector<int32_t> &seeds,
+                                    SharedCurveCache &curve_cache,
+                                    const MusicView *music = nullptr);
 SlotSkill resolve_slot_skill(const EngineMaster &master, const MemberState &member,
                              const SnapState *snap,
                              std::vector<std::string> *unsupported = nullptr,
@@ -1166,6 +1178,11 @@ struct SearchInput {
     std::function<double(const Totals &)> bound;
     std::function<std::pair<double, double>(const Team &, const Totals &)> interval;
     std::function<double(const std::vector<int> &, double)> member_upper_bound;
+    std::function<double(const std::vector<int> &, const std::array<int, 5> &, double)>
+        leaf_upper_bound;
+    std::function<double(const std::vector<int> &, const std::array<int, 5> &, size_t, double)>
+        prefix_upper_bound;
+    std::function<bool(int, int, int)> skill_dominates;
     std::function<SearchExact(const Team &)> exact;
     std::function<SearchExact(const Team &, double, const std::vector<double> &)> exact_with_power;
     SearchConstraints constraints;

@@ -45,6 +45,7 @@ void usage() {
            "out.json]\n"
            "                         [--assumed-placement 1..5] [--seeds 0,1] "
            "[--accuracy-just P] [--accuracy-great P] [--master-dir DIR]\n"
+           "  deckcalc gekisou-score-batch -i input.json [-o out.json]\n"
            "  deckcalc gekisou-rank  (-i input.json | -p problem.json) [-k N] [--criterion "
            "mean|max|min]\n"
            "                         [--oracle] [--time-limit S | --time-limit-ms MS] "
@@ -544,8 +545,11 @@ int run_gekisou_command(const std::string &command, int argc, char **argv) {
         }
         input.set("options", std::move(opts));
     }
-    const Json output = command == "gekisou-score" ? deckcalc::handle_gekisou_score(input)
-                                                   : deckcalc::handle_gekisou_rank(input);
+    const Json output = command == "gekisou-score"
+                            ? deckcalc::handle_gekisou_score(input)
+                            : (command == "gekisou-score-batch"
+                                   ? deckcalc::handle_gekisou_score_batch(input)
+                                   : deckcalc::handle_gekisou_rank(input));
     write_output(output, output_path);
     return 0;
 }
@@ -554,7 +558,7 @@ int run_gekisou_command(const std::string &command, int argc, char **argv) {
 
 int main(int argc, char **argv) {
     const std::string first = argc > 1 ? argv[1] : "";
-    if (first == "gekisou-score" || first == "gekisou-rank") {
+    if (first == "gekisou-score" || first == "gekisou-score-batch" || first == "gekisou-rank") {
         try {
             return run_gekisou_command(first, argc, argv);
         } catch (const std::exception &error) {

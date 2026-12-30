@@ -105,11 +105,12 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
         return merge_pairs(raw);
     };
 
-    std::unordered_map<std::string, std::vector<std::pair<double, int32_t>>> draw_cache;
+    std::unordered_map<uint64_t, std::vector<std::pair<double, int32_t>>> draw_cache;
     auto draw = [&](int32_t type, int32_t buff_percent,
                     int32_t minimum) -> const std::vector<std::pair<double, int32_t>> & {
-        std::string key = std::to_string(type) + "," + std::to_string(buff_percent) + "," +
-                          std::to_string(minimum);
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(type)) << 40) |
+                             (static_cast<uint64_t>(static_cast<uint32_t>(buff_percent)) << 8) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(minimum) & 0xFFu);
         auto it = draw_cache.find(key);
         if (it != draw_cache.end())
             return it->second;
@@ -146,7 +147,7 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
                 out.emplace_back(static_cast<double>(b - a) / static_cast<double>(total), r);
             lo = hi;
         }
-        return draw_cache.emplace(std::move(key), merge_pairs(out)).first->second;
+        return draw_cache.emplace(key, merge_pairs(out)).first->second;
     };
 
     LuckCurve curve;
@@ -162,32 +163,53 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
                     flags_of(s));
     };
 
-    std::unordered_map<int32_t, double> dist;
-    std::unordered_map<int32_t, double> spare;
-    auto push = [](std::unordered_map<int32_t, double> &out, int32_t s, double p) {
+    using DistVec = std::vector<std::pair<int32_t, double>>;
+    DistVec dist;
+    DistVec spare;
+    DistVec consume_tmp;
+    dist.reserve(64);
+    spare.reserve(64);
+    consume_tmp.reserve(16);
+    auto push = [](DistVec &out, int32_t s, double p) {
         if (p > 0.0)
-            out[s] += p;
+            out.emplace_back(s, p);
+    };
+    auto normalize_dist = [](DistVec &v) {
+        if (v.size() <= 1)
+            return;
+        std::sort(v.begin(), v.end(),
+                  [](const auto &a, const auto &b) { return a.first < b.first; });
+        size_t w = 0;
+        for (size_t r = 0; r < v.size(); ++r) {
+            if (w > 0 && v[w - 1].first == v[r].first)
+                v[w - 1].second += v[r].second;
+            else
+                v[w++] = v[r];
+        }
+        v.resize(w);
     };
     auto map_dist = [&](const auto &fn) {
         spare.clear();
         for (const auto &[s, p] : dist)
             fn(s, p, spare);
-        std::swap(dist, spare);
+        normalize_dist(spare);
+        dist.swap(spare);
     };
 
-    auto consume = [&](int32_t s, double p, int32_t buff,
-                       std::unordered_map<int32_t, double> &out) {
+    auto consume = [&](int32_t s, double p, int32_t buff, DistVec &out) {
         int32_t lot_cnt = lots_of(s) - 1;
         int32_t minimum = minimum_of(s);
-        std::vector<std::pair<double, int32_t>> first;
+        std::pair<double, int32_t> first_single{1.0, next_of(s)};
+        const std::vector<std::pair<double, int32_t>> *first_ptr = nullptr;
+        size_t first_len = 1;
         if (next_of(s) == -1) {
-            first = draw(0, buff, minimum);
+            first_ptr = &draw(0, buff, minimum);
+            first_len = first_ptr->size();
             minimum = 0;
-        } else {
-            first = {{1.0, next_of(s)}};
         }
         constexpr std::array<int32_t, 4> kLotByRush{0, 4, 3, 2};
-        for (const auto &[pn, result] : first) {
+        for (size_t fi = 0; fi < first_len; ++fi) {
+            const auto &[pn, result] = first_ptr ? (*first_ptr)[fi] : first_single;
             int32_t flags = flags_of(s);
             int32_t rush = rush_of(s);
             if (rush == 0 || result != 3)
@@ -229,13 +251,26 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
     };
     std::unordered_map<BasePointKey, std::vector<std::pair<double, int32_t>>, BasePointKeyHash>
         base_point_cache;
-    std::unordered_map<size_t, std::vector<LuckNoteRec>> notes_by_frame;
+    // CSR frame index over record.notes to avoid per-frame hash lookups.
+    const size_t num_frames = record.frames.size();
+    std::vector<size_t> note_counts(num_frames, 0);
     for (const auto &n : record.notes)
-        notes_by_frame[n.frame].push_back(n);
+        if (n.frame < num_frames)
+            ++note_counts[n.frame];
+    std::vector<size_t> note_offsets(num_frames + 1, 0);
+    for (size_t i = 0; i < num_frames; ++i)
+        note_offsets[i + 1] = note_offsets[i] + note_counts[i];
+    std::vector<size_t> note_cursor = note_offsets;
+    std::vector<LuckNoteRec> flat_notes(note_offsets[num_frames]);
+    for (const auto &n : record.notes)
+        if (n.frame < num_frames)
+            flat_notes[note_cursor[n.frame]++] = n;
+    std::vector<LuckNoteRec> luck_notes;
+    std::vector<int32_t> times_buf;
 
     for (int32_t range : luck_ranges) {
         ptrdiff_t first = -1;
-        for (size_t k = 0; k < record.frames.size(); ++k) {
+        for (size_t k = 0; k < num_frames; ++k) {
             if (record.frames[k].states[range] == kSStart) {
                 first = static_cast<ptrdiff_t>(k);
                 break;
@@ -251,7 +286,7 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
             }
         }
         dist.clear();
-        dist[pack(0, 0, -1, 0, 0, 0)] = 1.0;
+        dist.emplace_back(pack(0, 0, -1, 0, 0, 0), 1.0);
         for (size_t k = static_cast<size_t>(first); k <= last; ++k) {
             const auto &frame = record.frames[k];
             int32_t t = frames[span_begin + k].time_ms;
@@ -263,7 +298,7 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
             for (const auto &action : record.actions) {
                 if (action.frame != k || action.range != range)
                     continue;
-                map_dist([&](int32_t s, double p, std::unordered_map<int32_t, double> &out) {
+                map_dist([&](int32_t s, double p, DistVec &out) {
                     if (action.type == 11005) {
                         int32_t res = minimum_result_of(action.value);
                         push(out,
@@ -280,15 +315,14 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
             }
 
             bool gate_open = changed || (frame.playing == range);
-            std::vector<LuckNoteRec> luck_notes;
-            if (auto it = notes_by_frame.find(k); it != notes_by_frame.end()) {
-                for (const auto &n : it->second)
-                    if (n.range == range)
-                        luck_notes.push_back(n);
+            luck_notes.clear();
+            for (size_t ni = note_offsets[k]; ni < note_offsets[k + 1]; ++ni) {
+                if (flat_notes[ni].range == range)
+                    luck_notes.push_back(flat_notes[ni]);
             }
             const auto &judged = frames[span_begin + k].judged;
             if (luck_notes.empty() && judged.empty()) {
-                map_dist([&](int32_t s0, double p0, std::unordered_map<int32_t, double> &out) {
+                map_dist([&](int32_t s0, double p0, DistVec &out) {
                     std::vector<std::pair<int32_t, double>> branches{{s0, p0}};
                     if (!miss_rules.empty() && gate_open && (s0 & kPrevMiss) && !(s0 & kMissUsed)) {
                         for (const auto &rule : miss_rules) {
@@ -326,9 +360,9 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
                         if (sk)
                             s |= kSkill;
                         if (state == kSPlaying && lots_of(s) > 0 && !(s & kFrameLot)) {
-                            std::unordered_map<int32_t, double> tmp;
-                            consume(s, q, 0, tmp);
-                            for (const auto &[c, cq] : tmp)
+                            consume_tmp.clear();
+                            consume(s, q, 0, consume_tmp);
+                            for (const auto &[c, cq] : consume_tmp)
                                 tail(c, cq);
                         } else {
                             tail(s, q);
@@ -339,7 +373,7 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
             }
 
             if (!miss_rules.empty() && gate_open) {
-                map_dist([&](int32_t s, double p, std::unordered_map<int32_t, double> &out) {
+                map_dist([&](int32_t s, double p, DistVec &out) {
                     if (!(s & kPrevMiss) || (s & kMissUsed)) {
                         push(out, s, p);
                         return;
@@ -360,7 +394,7 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
                 });
             }
 
-            map_dist([&](int32_t s, double p, std::unordered_map<int32_t, double> &out) {
+            map_dist([&](int32_t s, double p, DistVec &out) {
                 bool sk = (s & kSkill) != 0;
                 if (frame.playing == range)
                     sk = (rush_of(s) != 0);
@@ -407,7 +441,7 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
                 }
                 const auto &points = it->second;
                 bool consumes = (state <= kSEnd);
-                map_dist([&](int32_t s, double p, std::unordered_map<int32_t, double> &out) {
+                map_dist([&](int32_t s, double p, DistVec &out) {
                     for (const auto &[pb, add] : points) {
                         int32_t next = add_gauge(s, add);
                         if (consumes && lots_of(next) > 0)
@@ -418,15 +452,15 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
                 });
             };
 
-            std::vector<int32_t> times;
+            times_buf.clear();
             for (const auto &n : luck_notes)
-                times.push_back(n.time_ms);
+                times_buf.push_back(n.time_ms);
             for (const auto &n : judged)
-                times.push_back(n.time_ms);
-            std::sort(times.begin(), times.end());
-            times.erase(std::unique(times.begin(), times.end()), times.end());
+                times_buf.push_back(n.time_ms);
+            std::sort(times_buf.begin(), times_buf.end());
+            times_buf.erase(std::unique(times_buf.begin(), times_buf.end()), times_buf.end());
 
-            for (int32_t time : times) {
+            for (int32_t time : times_buf) {
                 if (time >= t)
                     continue;
                 for (const auto &n : luck_notes)
@@ -451,7 +485,7 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
                 }
                 if (!found_b && !luck_notes.empty())
                     buff = luck_notes.back().buff;
-                map_dist([&](int32_t s, double p, std::unordered_map<int32_t, double> &out) {
+                map_dist([&](int32_t s, double p, DistVec &out) {
                     if (lots_of(s) > 0 && !(s & kFrameLot))
                         consume(s, p, buff, out);
                     else
@@ -459,14 +493,14 @@ LuckCurve luck_curve(const GekisouTables &tables, const LuckRecord &record,
                 });
             }
             if (finishing) {
-                map_dist([&](int32_t s, double p, std::unordered_map<int32_t, double> &out) {
+                map_dist([&](int32_t s, double p, DistVec &out) {
                     push(out, s & ~kBonus, p);
                 });
             }
             for (const auto &n : judged)
                 if (n.time_ms >= t)
                     observe(n.note_id, true);
-            map_dist([&](int32_t s, double p, std::unordered_map<int32_t, double> &out) {
+            map_dist([&](int32_t s, double p, DistVec &out) {
                 int32_t next = s & ~(kPrevMiss | kFrameMiss | kFrameLot);
                 if (s & kFrameMiss)
                     next |= kPrevMiss;
@@ -732,10 +766,10 @@ GekisoChart build_gekiso_chart(const EngineMaster &master, const ChartSource &so
     return gc;
 }
 
-GekisoContext expected_context(const EngineMaster &master, const GekisoChart &chart,
-                               const std::vector<Performer> &deck,
-                               std::unordered_map<std::string, LuckCurve> &curve_cache,
-                               const MusicView *music) {
+GekisoContext expected_context_impl(const EngineMaster &master, const GekisoChart &chart,
+                                    const std::vector<Performer> &deck,
+                                    std::unordered_map<std::string, LuckCurve> *curve_cache,
+                                    SharedCurveCache *shared_cache, const MusicView *music) {
     size_t n = chart.notes.size();
     const auto &index = chart.note_id_to_index;
     std::vector<int8_t> judgement = chart.judgements;
@@ -773,41 +807,81 @@ GekisoContext expected_context(const EngineMaster &master, const GekisoChart &ch
             luck_ranges.push_back(static_cast<int32_t>(r));
     }
 
-    std::ostringstream sig;
-    sig << std::setprecision(std::numeric_limits<double>::max_digits10);
-    for (const auto &a : record.actions)
-        sig << a.frame << ":" << a.range << ":" << a.type << ":" << a.value << ":" << a.limit << ":"
-            << a.chance << ";";
-    sig << "|";
-    for (const auto &m : misses)
-        sig << m.value << ":" << m.chance << ";";
-    sig << "|";
+    std::string signature;
+    signature.reserve(record.actions.size() * 28 + misses.size() * 12 + record.notes.size() * 28 +
+                      record.frames.size() * 16 + 32);
+    auto append_val = [&](const auto &v) {
+        const char *p = reinterpret_cast<const char *>(&v);
+        signature.append(p, sizeof(v));
+    };
+    uint32_t cnt = static_cast<uint32_t>(record.actions.size());
+    append_val(cnt);
+    for (const auto &a : record.actions) {
+        append_val(a.frame);
+        append_val(a.range);
+        append_val(a.type);
+        append_val(a.value);
+        append_val(a.limit);
+        double ch = (a.chance == 0.0) ? 0.0 : a.chance;
+        append_val(ch);
+    }
+    cnt = static_cast<uint32_t>(misses.size());
+    append_val(cnt);
+    for (const auto &m : misses) {
+        append_val(m.value);
+        double ch = (m.chance == 0.0) ? 0.0 : m.chance;
+        append_val(ch);
+    }
+    cnt = static_cast<uint32_t>(record.notes.size());
+    append_val(cnt);
     for (const auto &nt : record.notes) {
         float sp = (nt.speed == 0.0f) ? 0.0f : nt.speed;
-        uint32_t sb = 0;
-        std::memcpy(&sb, &sp, sizeof(sb));
-        sig << nt.frame << ":" << nt.range << ":" << nt.op << ":" << nt.time_ms << ":"
-            << nt.judgement << ":" << sb << ":" << nt.buff << ";";
+        append_val(nt.frame);
+        append_val(nt.range);
+        append_val(nt.op);
+        append_val(nt.time_ms);
+        append_val(nt.judgement);
+        append_val(sp);
+        append_val(nt.buff);
     }
-    sig << "|";
+    cnt = static_cast<uint32_t>(record.frames.size());
+    append_val(cnt);
     for (const auto &fr : record.frames) {
+        uint32_t ns = static_cast<uint32_t>(fr.states.size());
+        append_val(ns);
         for (int32_t s : fr.states)
-            sig << s << ".";
-        sig << "/";
+            append_val(s);
+        uint32_t nu = static_cast<uint32_t>(fr.updates.size());
+        append_val(nu);
         for (int32_t u : fr.updates)
-            sig << u << ".";
-        sig << ":" << fr.playing << ",";
+            append_val(u);
+        append_val(fr.playing);
     }
-    std::string signature = sig.str();
-    auto cit = curve_cache.find(signature);
-    if (cit == curve_cache.end()) {
-        cit = curve_cache
-                  .emplace(std::move(signature),
-                           luck_curve(master.live.gekiso, record, chart.play.frames,
-                                      chart.span.first, luck_ranges, misses))
-                  .first;
+    const LuckCurve *curve_ptr = nullptr;
+    std::shared_ptr<const LuckCurve> shared_holder;
+    if (shared_cache) {
+        std::lock_guard<std::mutex> lock(shared_cache->mtx);
+        auto cit = shared_cache->map.find(signature);
+        if (cit != shared_cache->map.end())
+            shared_holder = cit->second;
+    } else if (curve_cache) {
+        auto cit = curve_cache->find(signature);
+        if (cit != curve_cache->end())
+            curve_ptr = &cit->second;
     }
-    const auto &curve = cit->second;
+    if (!curve_ptr && !shared_holder) {
+        LuckCurve computed = luck_curve(master.live.gekiso, record, chart.play.frames,
+                                        chart.span.first, luck_ranges, misses);
+        if (shared_cache) {
+            auto ptr = std::make_shared<LuckCurve>(std::move(computed));
+            std::lock_guard<std::mutex> lock(shared_cache->mtx);
+            auto [it, _] = shared_cache->map.emplace(std::move(signature), ptr);
+            shared_holder = it->second;
+        } else {
+            curve_ptr = &curve_cache->emplace(std::move(signature), std::move(computed)).first->second;
+        }
+    }
+    const LuckCurve &curve = shared_holder ? *shared_holder : *curve_ptr;
     double bonus =
         static_cast<double>(std::min(100 + master.live.gekiso.rush_percent, 200)) / 100.0 - 1.0;
     std::vector<double> up(n, 0.0);
@@ -829,7 +903,7 @@ GekisoContext gekiso_context(const EngineMaster &master, const GekisoChart &char
                              std::unordered_map<std::string, LuckCurve> &curve_cache,
                              const MusicView *music) {
     if (chart.luck && seeds.empty())
-        return expected_context(master, chart, deck, curve_cache, music);
+        return expected_context_impl(master, chart, deck, &curve_cache, nullptr, music);
     size_t n = chart.notes.size();
     const auto &index = chart.note_id_to_index;
     std::vector<int8_t> judgement = chart.judgements;
@@ -877,6 +951,16 @@ GekisoContext gekiso_context(const EngineMaster &master, const GekisoChart &char
         luck[i] /= static_cast<double>(runs.size());
     }
     return {std::move(judgement), std::move(gk), std::move(up), std::move(luck), runs.size()};
+}
+
+GekisoContext gekiso_context_shared(const EngineMaster &master, const GekisoChart &chart,
+                                    const std::vector<Performer> &deck,
+                                    const std::vector<int32_t> &seeds,
+                                    SharedCurveCache &curve_cache, const MusicView *music) {
+    if (chart.luck && seeds.empty())
+        return expected_context_impl(master, chart, deck, nullptr, &curve_cache, music);
+    std::unordered_map<std::string, LuckCurve> unused;
+    return gekiso_context(master, chart, deck, seeds, unused, music);
 }
 
 SlotSkill resolve_slot_skill(const EngineMaster &master, const MemberState &member,
@@ -1147,8 +1231,21 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
         return (event_times[a] != event_times[b]) ? (event_times[a] < event_times[b]) : (a < b);
     });
 
-    std::vector<float> note_a(n);
-    std::vector<float> combo_factor(n);
+    struct ScoreScratch {
+        std::vector<float> note_a;
+        std::vector<float> combo_factor;
+        std::vector<float> note_c;
+        std::vector<double> base_note;
+    };
+    thread_local ScoreScratch scratch;
+    if (scratch.note_a.size() < n) {
+        scratch.note_a.resize(n);
+        scratch.combo_factor.resize(n);
+        scratch.note_c.resize(n);
+        scratch.base_note.resize(n);
+    }
+    auto &note_a = scratch.note_a;
+    auto &combo_factor = scratch.combo_factor;
     for (size_t i = 0; i < n; ++i) {
         note_a[i] = f32(chart.note_frac[i] * t);
         combo_factor[i] = f32(ctx.gk[i] * chart.combo_factor[i]);
@@ -1281,8 +1378,8 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
     if (can_use_window_deltas) {
         const float count_f = static_cast<float>(count);
         const double count_d = static_cast<double>(count);
-        std::vector<float> note_c(n);
-        std::vector<double> base_note(n);
+        auto &note_c = scratch.note_c;
+        auto &base_note = scratch.base_note;
         double base_total = 0.0;
         std::array<double, 3> base_range{0.0, 0.0, 0.0};
         auto score_note = [&](size_t i, float live) -> double {
@@ -1308,8 +1405,8 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
         const size_t num_ev = firing.size();
         std::array<std::array<double, 5>, 5> delta_total{};
         std::array<std::array<std::array<double, 3>, 5>, 5> delta_range{};
-        std::vector<ActiveEff> active;
-        active.reserve(8);
+        std::array<ActiveEff, 16> active{};
+        size_t active_size = 0;
 
         for (size_t c = 0; c < num_ev; ++c) {
             const int32_t start = event_times[firing[c]];
@@ -1318,7 +1415,7 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
                 chart.times.begin());
             for (int32_t cls = 0; cls < classes; ++cls) {
                 const auto &slot = slots[class_rep_slot[static_cast<size_t>(cls)]];
-                active.clear();
+                active_size = 0;
                 float factor = 0.0f;
                 std::array<float, 7> channel{};
                 int32_t max_end = start;
@@ -1330,15 +1427,15 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
                     float diff = f32(static_cast<double>(eff.delta) / 100000.0);
                     if (eff.type == 2000) {
                         factor = f32(factor + diff);
-                        active.push_back({end, 0, eff.delta});
+                        active[active_size++] = {end, 0, eff.delta};
                     } else {
                         for (int32_t which : eff.judgements) {
                             channel[which] = f32(channel[which] + diff);
-                            active.push_back({end, which, eff.delta});
+                            active[active_size++] = {end, which, eff.delta};
                         }
                     }
                 }
-                if (active.empty() || max_end <= start)
+                if (active_size == 0 || max_end <= start)
                     continue;
                 const size_t hi = static_cast<size_t>(
                     std::lower_bound(chart.times.begin() + static_cast<ptrdiff_t>(lo),
@@ -1348,7 +1445,7 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
                 std::array<double, 3> dr{0.0, 0.0, 0.0};
                 for (size_t i = lo; i < hi; ++i) {
                     const int32_t time = chart.times[i];
-                    for (ptrdiff_t a = static_cast<ptrdiff_t>(active.size()) - 1; a >= 0; --a) {
+                    for (ptrdiff_t a = static_cast<ptrdiff_t>(active_size) - 1; a >= 0; --a) {
                         if (active[static_cast<size_t>(a)].end <= time) {
                             auto [_, which, delta] = active[static_cast<size_t>(a)];
                             float diff = f32(static_cast<double>(delta) / 100000.0);
@@ -1356,7 +1453,7 @@ OrderScores score_orders_gekiso(const EngineMaster &master, const GekisoChart &c
                                 factor = f32(factor - diff);
                             else
                                 channel[which] = f32(channel[which] - diff);
-                            active.erase(active.begin() + a);
+                            active[static_cast<size_t>(a)] = active[--active_size];
                         }
                     }
                     const float live = f32(factor + channel[ctx.judgement[i]]);

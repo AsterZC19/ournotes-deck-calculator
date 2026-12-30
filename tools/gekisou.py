@@ -157,6 +157,34 @@ def cmd_score(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_score_batch(args: argparse.Namespace) -> int:
+    input_path = Path(args.input).expanduser().resolve()
+    if not input_path.is_file():
+        print(f"错误: 找不到 batch input 文件: {input_path}", file=sys.stderr)
+        return 2
+    try:
+        payload = json.loads(input_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        print(f"错误: JSON 解析失败: {exc}", file=sys.stderr)
+        return 2
+    try:
+        result = _run_bridge("score-batch", payload)
+    except RuntimeError as exc:
+        print(f"错误: {exc}", file=sys.stderr)
+        return 1
+    if args.output:
+        out_path = Path(args.output).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        if not args.quiet:
+            print(f"批量评分结果已写入: {out_path}", file=sys.stderr)
+    else:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def cmd_rank(args: argparse.Namespace) -> int:
     problem_path = Path(args.problem).expanduser().resolve()
     if not problem_path.is_file():
@@ -303,6 +331,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_score.add_argument("-o", "--output", default=None, help="输出 JSON 结果路径")
     p_score.add_argument("-q", "--quiet", action="store_true", help="静默模式")
     p_score.set_defaults(func=cmd_score)
+
+    # score-batch
+    p_batch = subparsers.add_parser("score-batch", help="单次加载 Master 批量计算多个激奏编队得分")
+    p_batch.add_argument("-i", "--input", required=True, help="批量评分输入 JSON 路径")
+    p_batch.add_argument("-o", "--output", default=None, help="输出 JSON 结果路径")
+    p_batch.add_argument("-q", "--quiet", action="store_true", help="静默模式")
+    p_batch.set_defaults(func=cmd_score_batch)
 
     # rank
     p_rank = subparsers.add_parser("rank", help="搜索激奏最优编队")
