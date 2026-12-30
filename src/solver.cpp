@@ -391,6 +391,9 @@ struct TopKPool {
     int k = 1;
     std::unordered_map<SelectionSet, Solution, SelectionHash> pool;
     double kth_score = -std::numeric_limits<double>::infinity();
+    int64_t kth_power = 0;
+    int64_t kth_leader = 0;
+    SelectionSet kth_member_set{};
 
     static bool is_better(const Solution &a, const Solution &b) {
         return SolutionBetter{}(a, b);
@@ -399,6 +402,9 @@ struct TopKPool {
     void update_kth() {
         if (static_cast<int>(pool.size()) < k) {
             kth_score = -std::numeric_limits<double>::infinity();
+            kth_power = 0;
+            kth_leader = 0;
+            kth_member_set = {};
             return;
         }
         auto worst_it = pool.begin();
@@ -408,6 +414,9 @@ struct TopKPool {
             }
         }
         kth_score = worst_it->second.index;
+        kth_power = worst_it->second.evaluation.power;
+        kth_leader = worst_it->second.evaluation.leader;
+        kth_member_set = worst_it->second.member_set;
     }
 
     double cutoff() const {
@@ -499,6 +508,8 @@ struct ClassSearch {
     std::mutex *pool_mutex = nullptr;
     TopKPool *shared_pool = nullptr;
     std::atomic<double> *shared_cutoff = nullptr;
+    std::atomic<uint64_t> *shared_pool_version = nullptr;
+    uint64_t local_pool_version_ = 0;
     std::vector<std::vector<double>> dfs_powers_, dfs_gains_;
     std::vector<double> rem_gain_order_;
     std::vector<std::vector<int>> order_class_order_;
@@ -591,6 +602,62 @@ struct ClassSearch {
         }
     }
 
+    void sync_shared_pool() {
+        if (pool_mutex && shared_pool && shared_pool_version) {
+            const uint64_t ver = shared_pool_version->load(std::memory_order_acquire);
+            if (ver != local_pool_version_) {
+                std::lock_guard<std::mutex> lock(*pool_mutex);
+                pool = *shared_pool;
+                local_pool_version_ = shared_pool_version->load(std::memory_order_relaxed);
+            }
+        }
+    }
+    bool can_prune_global(double score_ub, double power_ub, int64_t leader_id,
+                          const SelectionSet *exact_set = nullptr) {
+        sync_shared_pool();
+        if (static_cast<int>(pool.pool.size()) < pool.k)
+            return false;
+        if (score_ub < pool.kth_score)
+            return true;
+        if (score_ub > pool.kth_score)
+            return false;
+        if (power_ub < static_cast<double>(pool.kth_power))
+            return true;
+        if (power_ub > static_cast<double>(pool.kth_power))
+            return false;
+        if (leader_id > pool.kth_leader)
+            return true;
+        if (leader_id < pool.kth_leader)
+            return false;
+        if (exact_set != nullptr && !(*exact_set == pool.kth_member_set))
+            return pool.kth_member_set.values < exact_set->values;
+        return false;
+    }
+    bool can_prune_current(double score_ub, double power_ub) {
+        sync_shared_pool();
+        const auto it = pool.pool.find(current_set_);
+        if (it == pool.pool.end())
+            return can_prune_global(score_ub, power_ub, game.leader_id, &current_set_);
+        const Solution &inc = it->second;
+        if (score_ub < inc.index)
+            return true;
+        if (score_ub > inc.index)
+            return false;
+        if (power_ub < static_cast<double>(inc.evaluation.power))
+            return true;
+        if (power_ub > static_cast<double>(inc.evaluation.power))
+            return false;
+        return game.leader_id >= inc.evaluation.leader;
+    }
+    double eval_cutoff_for_current(double power_ub) {
+        sync_shared_pool();
+        const double cut = std::max(pool.cutoff(), pool.set_score(current_set_));
+        if (!std::isfinite(cut))
+            return cut;
+        if (!can_prune_current(cut, power_ub))
+            return std::nextafter(cut, -std::numeric_limits<double>::infinity());
+        return cut;
+    }
     double cutoff() const {
         double c = pool.cutoff();
         if (shared_cutoff)
@@ -606,6 +673,14 @@ struct ClassSearch {
             if (shared_pool->consider(std::move(candidate))) {
                 shared_cutoff->store(shared_pool->cutoff(), std::memory_order_relaxed);
                 pool = *shared_pool;
+                if (shared_pool_version) {
+                    local_pool_version_ =
+                        shared_pool_version->fetch_add(1, std::memory_order_release) + 1;
+                }
+            } else {
+                pool = *shared_pool;
+                if (shared_pool_version)
+                    local_pool_version_ = shared_pool_version->load(std::memory_order_relaxed);
             }
         } else {
             pool.consider(std::move(candidate));
@@ -766,9 +841,11 @@ struct ClassSearch {
         ++class_nodes;
         if (expired())
             return;
-        if (cap(power + rem_power_[depth],
-                std::nextafter(gain + rem_gain_[depth], std::numeric_limits<double>::infinity())) <=
-            current_set_cutoff()) {
+        if (can_prune_current(
+                cap(power + rem_power_[depth],
+                    std::nextafter(gain + rem_gain_[depth],
+                                   std::numeric_limits<double>::infinity())),
+                static_cast<double>(power + rem_power_[depth]))) {
             ++pruned;
             return;
         }
@@ -795,15 +872,15 @@ struct ClassSearch {
                 {shared.members[pair.member]->id, shared.snapshots[pair.snap]->id, row + 1});
             matched_power += exact_power[row][pair.snap];
         }
-        if (cap(matched_power, gain) <= current_set_cutoff()) {
+        if (can_prune_current(cap(matched_power, gain), static_cast<double>(matched_power))) {
             ++pruned;
             return;
         }
         ++score_evaluations;
+        const double eval_cut = eval_cutoff_for_current(static_cast<double>(matched_power));
         std::optional<Evaluation> evaluation;
         if (shared.average_objective && matched_power >= 0) {
-            evaluation =
-                shared.engine->evaluate_mean_if_above(formation, current_set_cutoff(), order_stats);
+            evaluation = shared.engine->evaluate_mean_if_above(formation, eval_cut, order_stats);
         } else if (shared.average_objective || matched_power < 0) {
             evaluation = shared.average_objective ? shared.engine->evaluate_mean(formation)
                                                   : shared.engine->evaluate_theoretical(formation);
@@ -812,10 +889,9 @@ struct ClassSearch {
                 orders *= i;
             order_stats.evaluated += orders;
         } else {
-            evaluation = shared.engine->evaluate_best_order(formation, bound, current_set_cutoff(),
-                                                            order_stats);
+            evaluation = shared.engine->evaluate_best_order(formation, bound, eval_cut, order_stats);
         }
-        if (!evaluation || *evaluation->ranking_score <= current_set_cutoff())
+        if (!evaluation)
             return;
         Solution candidate;
         candidate.found = true;
@@ -829,9 +905,11 @@ struct ClassSearch {
         ++class_nodes;
         if (expired())
             return;
-        if (cap(power + rem_power_[depth],
-                std::nextafter(gain + rem_gain_order_[depth],
-                               std::numeric_limits<double>::infinity())) <= current_set_cutoff()) {
+        if (can_prune_current(
+                cap(power + rem_power_[depth],
+                    std::nextafter(gain + rem_gain_order_[depth],
+                                   std::numeric_limits<double>::infinity())),
+                static_cast<double>(power + rem_power_[depth]))) {
             ++pruned;
             return;
         }
@@ -895,13 +973,15 @@ struct ClassSearch {
                                std::numeric_limits<double>::infinity());
         }
 
-        if (cap(matched_power, max_all_orders_gain) <= current_set_cutoff()) {
+        if (can_prune_current(cap(matched_power, max_all_orders_gain),
+                              static_cast<double>(matched_power))) {
             ++pruned;
             mark_handled();
             return;
         }
 
         ++score_evaluations;
+        const double eval_cut = eval_cutoff_for_current(static_cast<double>(matched_power));
         std::optional<Evaluation> evaluation;
         if (matched_power < 0) {
             evaluation = shared.engine->evaluate_theoretical(formation);
@@ -910,14 +990,13 @@ struct ClassSearch {
                 orders *= i;
             order_stats.evaluated += orders;
         } else {
-            evaluation = shared.engine->evaluate_best_order(formation, bound, current_set_cutoff(),
-                                                            order_stats);
+            evaluation = shared.engine->evaluate_best_order(formation, bound, eval_cut, order_stats);
         }
 
         if (!timed_out)
             mark_handled();
 
-        if (!evaluation || *evaluation->ranking_score <= current_set_cutoff())
+        if (!evaluation)
             return;
 
         Solution candidate;
@@ -950,7 +1029,7 @@ struct ClassSearch {
             const auto &entry = sorted_orders_[order_index];
             if (expired())
                 return;
-            if (entry.cap <= current_set_cutoff()) {
+            if (can_prune_current(entry.cap, static_cast<double>(rem_power_[0]))) {
                 order_bound_pruned += sorted_orders_.size() - order_index;
                 break;
             }
@@ -1026,7 +1105,7 @@ struct ClassSearch {
             }
         }
         const double max_assigned_gain = assign_dp[states - 1];
-        if (cap(power_upper, max_assigned_gain) <= current_set_cutoff()) {
+        if (can_prune_current(cap(power_upper, max_assigned_gain), power_upper)) {
             ++pruned;
             ++composition_bound_pruned;
             return;
@@ -1116,7 +1195,8 @@ struct ClassSearch {
             exact_power_ub = std::min(exact_power_ub, snap_ub);
         }
         if ((has_team_conditions || shared.distinct_snapshots) &&
-            cap(static_cast<double>(exact_power_ub), max_assigned_gain) <= current_set_cutoff()) {
+            can_prune_current(cap(static_cast<double>(exact_power_ub), max_assigned_gain),
+                              static_cast<double>(exact_power_ub))) {
             ++pruned;
             ++composition_bound_pruned;
             return;
@@ -1211,7 +1291,7 @@ struct ClassSearch {
                                       std::numeric_limits<double>::infinity());
         }
         const double safe_gain = std::min(g, pos_gain);
-        if (cap(p, safe_gain) <= cutoff()) {
+        if (can_prune_global(cap(p, safe_gain), p, game.leader_id)) {
             ++pruned;
             return;
         }
@@ -2730,7 +2810,8 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
             auto run_leader = [&](ClassSearch &s, int64_t leader_id) -> bool {
                 const double leader_score_cap =
                     s.cap(leader_potential.at(leader_id), max_leader_gain);
-                if (leader_score_cap <= s.cutoff()) {
+                if (s.can_prune_global(leader_score_cap, leader_potential.at(leader_id),
+                                       leader_id)) {
                     return true;
                 }
                 s.game = build_game(leader_id, false);
@@ -2803,6 +2884,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
                     std::mutex pool_mtx;
                     std::mutex progress_mtx;
                     std::atomic<double> shared_cut(search.pool.cutoff());
+                    std::atomic<uint64_t> shared_pool_version(0);
                     std::atomic<size_t> next_idx(0);
                     std::vector<std::unique_ptr<ClassSearch>> workers(num_workers);
                     std::vector<int64_t> worker_proven(num_workers, 0);
@@ -2814,6 +2896,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
                         workers[w]->pool_mutex = &pool_mtx;
                         workers[w]->shared_pool = &search.pool;
                         workers[w]->shared_cutoff = &shared_cut;
+                        workers[w]->shared_pool_version = &shared_pool_version;
                     }
                     auto worker_fn = [&](size_t w) {
                         try {
@@ -2826,10 +2909,7 @@ RankResult rank_formations(const Engine &engine, const RankOptions &options) {
                                     ws.timed_out = true;
                                     break;
                                 }
-                                {
-                                    std::lock_guard<std::mutex> lock(pool_mtx);
-                                    ws.pool = search.pool;
-                                }
+                                ws.sync_shared_pool();
                                 const int64_t lid = leader_ids[idx];
                                 if (!run_leader(ws, lid)) {
                                     break;
